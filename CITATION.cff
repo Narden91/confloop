@@ -3,6 +3,14 @@ message: "If you use confloop in your research, please cite it using the metadat
 title: "confloop: Closed-Loop Conformal Prediction in Python"
 version: "0.5.0"
 date-released: "2026-12-28"
+doi: "10.5281/zenodo.25715828"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25715828"
+    description: "Zenodo archive for confloop v0.5.0"
+  - type: doi
+    value: "10.5281/zenodo.25715827"
+    description: "Zenodo concept DOI (all versions)"
 license: "MIT"
 repository-code: "https://github.com/Narden91/confloop"
 authors:

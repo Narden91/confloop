@@ -9,7 +9,8 @@
 [![Core](https://img.shields.io/badge/core-NumPy%20%2B%20SciPy-013243?style=flat-square&logo=numpy&logoColor=white)](pyproject.toml)
 [![Typing](https://img.shields.io/badge/typing-mypy%20strict%20%7C%20PEP%20561-2A6DB2?style=flat-square)](pyproject.toml)
 [![Code Style](https://img.shields.io/badge/code%20style-ruff-D7FF64?style=flat-square&logo=ruff&logoColor=111111)](https://docs.astral.sh/ruff/)
-[![Version](https://img.shields.io/badge/version-0.5.0-0D9488?style=flat-square)](CHANGELOG.md)
+[![PyPI](https://img.shields.io/pypi/v/confloop?style=flat-square&color=0D9488&label=PyPI)](https://pypi.org/project/confloop/)
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25715827-007EC6?style=flat-square)](https://doi.org/10.5281/zenodo.25715827)
 [![License: MIT](https://img.shields.io/badge/license-MIT-F59E0B?style=flat-square)](LICENSE)
 
 [Installation](#installation) • [Quickstart](#quickstart) • [Operators](#operators-at-a-glance) • [Examples](#usage-examples) • [Adapters](#optional-adapters) • [Validity](#validity-boundaries) • [Docs](#documentation) • [API](#public-api) • [Citation](#citation)
@@ -381,6 +382,7 @@ Citation metadata is provided in [`CITATION.cff`](CITATION.cff):
   version = {0.5.0},
   year    = {2026},
   license = {MIT},
+  doi     = {10.5281/zenodo.25715828},
   url     = {https://github.com/Narden91/confloop}
 }
 ```
