@@ -17,16 +17,17 @@ Standard split-conformal prediction relies on passive, exchangeable samples. Clo
 
 | Closed-Loop Problem | Recommended Operator | Module | Guide |
 | :--- | :--- | :--- | :--- |
-| Select up to `capacity` candidates with conditional FDR `<= q` | `BatchConformalSelector` (`strategy="thin"`) | `confloop.selection` | [Operators](operators.md#1-batch-conformal-selection-confloopselection) |
-| Calibrate per-horizon intervals across regimes with finite-sample PAC bounds | `MondrianHorizonCalibrator` | `confloop.mondrian` | [Operators](operators.md#2-mondrian-horizon-calibration-confloopmondrian) |
-| Track intervals on periodic series with feedback delay `K` | `DelayBlockTracker` (`Phase-ACI+`) | `confloop.tracking` | [Operators](operators.md#3-delayed-feedback-tracking-conflooptracking) |
-| Choose calendar granularity or check clock confounding | `CalSelectPlus`, `MatchedClockControls` | `confloop.tracking` | [Operators](operators.md#3-delayed-feedback-tracking-conflooptracking) |
-| Detect shift under optional stopping and route to fast/backup/human tiers | `BettingCUSUM`, `GuardBandDeferral`, `ConformalCascadeGate` | `confloop.cascade` | [Operators](operators.md#4-shift-detection-and-deferral-confloopcascade) |
-| Evaluate coverage, interval sharpness, FDR/FCR, AURC, or block bootstrap CIs | Metric functions | `confloop.metrics` | [Metrics & Contracts](metrics-and-contracts.md) |
+| Select up to `capacity` candidates with conditional FDR `<= q` or FCR intervals | `BatchConformalSelector` (`strategy="thin"`), `weighted_lexicographic_pvalues`, `bh_fcr_intervals` | `confloop.selection` | [Operators](operators.md#1-batch-conformal-selection-confloopselection) |
+| Calibrate per-horizon intervals across regimes with finite-sample PAC bounds | `MondrianHorizonCalibrator` (symmetric or `signed_residuals=True`) | `confloop.mondrian` | [Operators](operators.md#2-mondrian-horizon-calibration-confloopmondrian) |
+| Track intervals on periodic series with feedback delay `K` | `DelayBlockTracker` (`Phase-ACI+`, `datetime64[ns]`, `max_pending`) | `confloop.tracking` | [Operators](operators.md#3-delayed-feedback-tracking-conflooptracking) |
+| Choose calendar granularity or check clock confounding | `CalSelectPlus` (single/multi-fold CV), `MatchedClockControls` | `confloop.tracking` | [Operators](operators.md#3-delayed-feedback-tracking-conflooptracking) |
+| Detect shift under optional stopping and route to fast/backup/human tiers | `BettingCUSUM`, `GuardBandDeferral`, `ConformalCascadeGate`, `welch_satterthwaite_df` | `confloop.cascade` | [Operators](operators.md#4-shift-detection-and-deferral-confloopcascade) |
+| Integrate lazily with `pyribs`, `BoTorch`, `scikit-learn`, or `PyTorch` | `ConformalRibsSelector`, `BoTorchConformalSelector`, `ConformalSklearnRegressor`, `torch_ensemble_guard` | `confloop.adapters` | [Architecture](architecture.md#optional-adapters-and-isolation) |
+| Evaluate coverage, interval sharpness, subgroup parity, FDR/FCR, AURC, or block bootstrap CIs | Metric functions & anti-leakage contracts | `confloop.metrics`, `confloop.contracts` | [Metrics & Contracts](metrics-and-contracts.md) |
 
 ## Documentation Map
 
-- [**Architecture**](architecture.md) — Package layout, pure `NumPy`/`SciPy` boundary, module dependency graph, immutability, serialization, and anti-leakage design.
+- [**Architecture**](architecture.md) — Package layout, pure `NumPy`/`SciPy` boundary, module dependency graph, immutability, serialization, lazy optional adapters, and anti-leakage design.
 - [**Operators Guide**](operators.md) — Mathematical definitions, configuration options, and runnable examples for all four operator modules.
 - [**Validity Boundaries**](validity.md) — Exact vs. PAC vs. anytime-valid vs. asymptotic guarantees, required assumptions, negative controls, and JCGM 101/106 rules.
 - [**Metrics & Anti-Leakage Contracts**](metrics-and-contracts.md) — Diagnostic metrics and runtime guards for unit isolation, causal timestamps, guarded labels, and RNG streams.

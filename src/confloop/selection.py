@@ -1,9 +1,8 @@
-"""Exchangeable batch conformal selection (C-thin vs C-rank)."""
+"""Exchangeable and weighted batch conformal selection (C-thin vs C-rank)."""
 
 from __future__ import annotations
 
 import math
-from bisect import bisect_left
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -11,33 +10,27 @@ from typing import Literal
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from confloop._contracts import check_disjoint_units, make_rng, reject_guarded, validate_probability
+from confloop._contracts import (
+    as_finite_1d,
+    as_finite_float,
+    as_non_bool_int,
+    check_disjoint_units,
+    make_rng,
+    reject_guarded,
+    validate_probability,
+)
 
 FloatArray = NDArray[np.float64]
 IndexArray = NDArray[np.intp]
 
 
-def _as_finite_1d(values: ArrayLike, name: str, *, allow_empty: bool = False) -> FloatArray:
-    arr = np.asarray(values, dtype=np.float64)
-    if arr.ndim != 1 or (not allow_empty and arr.size == 0) or (arr.size > 0 and not np.all(np.isfinite(arr))):
-        raise ValueError(f"{name} must be a {'1D' if allow_empty else 'non-empty 1D'} finite array.")
-    return arr
-
-
-def _non_bool_int(value: int, name: str, *, minimum: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum}; got {value!r}.")
-    return int(value)
-
-
-def lexicographic_pvalues(
-    scores_cal: ArrayLike, scores_test: ArrayLike, rng: np.random.Generator | int | None = None,
-    *, tie_keys_cal: ArrayLike | None = None, tie_keys_test: ArrayLike | None = None,
-) -> FloatArray:
-    """Compute exact split-conformal p-values with lexicographic tie-breaking."""
-    reject_guarded(scores_cal, scores_test, rng, tie_keys_cal, tie_keys_test, context="lexicographic_pvalues")
-    cal, test = _as_finite_1d(scores_cal, "scores_cal"), _as_finite_1d(scores_test, "scores_test", allow_empty=True)
-    m, n = cal.size, test.size
+def _resolve_tie_keys(
+    m: int,
+    n: int,
+    rng: np.random.Generator | int | None,
+    tie_keys_cal: ArrayLike | None,
+    tie_keys_test: ArrayLike | None,
+) -> tuple[FloatArray, FloatArray]:
     if (tie_keys_cal is None) != (tie_keys_test is None):
         raise ValueError("tie_keys_cal and tie_keys_test must both be provided or both omitted.")
     if tie_keys_cal is None:
@@ -45,26 +38,98 @@ def lexicographic_pvalues(
         eta = gen.random(m + n)
         while np.unique(eta).size != m + n:
             eta = gen.random(m + n)
-        eta_cal, eta_test = eta[:m], eta[m:]
-    else:
-        assert tie_keys_test is not None
-        eta_cal, eta_test = _as_finite_1d(tie_keys_cal, "tie_keys_cal"), _as_finite_1d(tie_keys_test, "tie_keys_test", allow_empty=True)
-        if eta_cal.size != m or eta_test.size != n:
-            raise ValueError("tie_keys_cal and tie_keys_test must align with scores_cal and scores_test.")
-        if np.unique(np.concatenate([eta_cal, eta_test])).size != m + n:
-            raise ValueError("All tie keys across calibration and test slots must be unique.")
+        return eta[:m], eta[m:]
+    assert tie_keys_test is not None
+    eta_cal = as_finite_1d(tie_keys_cal, "tie_keys_cal")
+    eta_test = as_finite_1d(tie_keys_test, "tie_keys_test", allow_empty=True)
+    if eta_cal.size != m or eta_test.size != n:
+        raise ValueError("tie_keys_cal and tie_keys_test must align with scores_cal and scores_test.")
+    if np.unique(np.concatenate([eta_cal, eta_test])).size != m + n:
+        raise ValueError("All tie keys across calibration and test slots must be unique.")
+    return eta_cal, eta_test
+
+
+def lexicographic_pvalues(
+    scores_cal: ArrayLike,
+    scores_test: ArrayLike,
+    rng: np.random.Generator | int | None = None,
+    *,
+    tie_keys_cal: ArrayLike | None = None,
+    tie_keys_test: ArrayLike | None = None,
+) -> FloatArray:
+    """Compute exact split-conformal p-values with vectorized lexicographic tie-breaking."""
+    reject_guarded(scores_cal, scores_test, rng, tie_keys_cal, tie_keys_test, context="lexicographic_pvalues")
+    cal = as_finite_1d(scores_cal, "scores_cal")
+    test = as_finite_1d(scores_test, "scores_test", allow_empty=True)
+    m, n = cal.size, test.size
+    eta_cal, eta_test = _resolve_tie_keys(m, n, rng, tie_keys_cal, tie_keys_test)
     if n == 0:
         return np.empty((0,), dtype=np.float64)
-    sorted_cal = sorted(zip(cal.tolist(), eta_cal.tolist(), strict=True))
-    counts = [1 + bisect_left(sorted_cal, (s, k)) for s, k in zip(test.tolist(), eta_test.tolist(), strict=True)]
+
+    all_scores = np.concatenate((cal, test))
+    all_keys = np.concatenate((eta_cal, eta_test))
+    is_cal = np.zeros(m + n, dtype=np.intp)
+    is_cal[:m] = 1
+    order = np.lexsort((all_keys, all_scores))
+    ranks = np.empty(m + n, dtype=np.intp)
+    ranks[order] = np.cumsum(is_cal[order])
+    counts = 1 + ranks[m:]
     return np.asarray(counts, dtype=np.float64) / float(m + 1)
+
+
+def weighted_lexicographic_pvalues(
+    scores_cal: ArrayLike,
+    scores_test: ArrayLike,
+    weights_cal: ArrayLike,
+    weights_test: ArrayLike,
+    rng: np.random.Generator | int | None = None,
+    *,
+    tie_keys_cal: ArrayLike | None = None,
+    tie_keys_test: ArrayLike | None = None,
+) -> FloatArray:
+    """Compute weighted split-conformal p-values with vectorized lexicographic tie-breaking."""
+    reject_guarded(
+        scores_cal,
+        scores_test,
+        weights_cal,
+        weights_test,
+        rng,
+        tie_keys_cal,
+        tie_keys_test,
+        context="weighted_lexicographic_pvalues",
+    )
+    cal = as_finite_1d(scores_cal, "scores_cal")
+    test = as_finite_1d(scores_test, "scores_test", allow_empty=True)
+    w_cal = as_finite_1d(weights_cal, "weights_cal", non_negative=True)
+    w_test = as_finite_1d(weights_test, "weights_test", allow_empty=True, non_negative=True)
+    m, n = cal.size, test.size
+    if w_cal.size != m:
+        raise ValueError(f"weights_cal length ({w_cal.size}) must match scores_cal length ({m}).")
+    if w_test.size != n:
+        raise ValueError(f"weights_test length ({w_test.size}) must match scores_test length ({n}).")
+    total_cal_w = float(np.sum(w_cal))
+    if total_cal_w <= 0.0:
+        raise ValueError("weights_cal must have strictly positive sum.")
+    eta_cal, eta_test = _resolve_tie_keys(m, n, rng, tie_keys_cal, tie_keys_test)
+    if n == 0:
+        return np.empty((0,), dtype=np.float64)
+
+    all_scores = np.concatenate((cal, test))
+    all_keys = np.concatenate((eta_cal, eta_test))
+    cal_w_padded = np.concatenate((w_cal, np.zeros(n, dtype=np.float64)))
+    order = np.lexsort((all_keys, all_scores))
+    ranks_w = np.empty(m + n, dtype=np.float64)
+    ranks_w[order] = np.cumsum(cal_w_padded[order])
+    preceding_w = ranks_w[m:]
+    pvals = (w_test + preceding_w) / (w_test + total_cal_w)
+    return np.asarray(np.clip(pvals, 0.0, 1.0), dtype=np.float64)
 
 
 def bh_select(pvalues: ArrayLike, q: float) -> IndexArray:
     """Run step-up Benjamini-Hochberg selection and return sorted 0-based indices."""
     reject_guarded(pvalues, q, context="bh_select")
     q_f = validate_probability(q, "q", open_low=True, open_high=False)
-    p = _as_finite_1d(pvalues, "pvalues", allow_empty=True)
+    p = as_finite_1d(pvalues, "pvalues", allow_empty=True)
     if p.size > 0 and np.any((p < 0.0) | (p > 1.0)):
         raise ValueError("pvalues must lie in [0, 1].")
     m = p.size
@@ -80,7 +145,7 @@ def bh_select(pvalues: ArrayLike, q: float) -> IndexArray:
 def uniform_thin(discovery_idx: ArrayLike, capacity: int, rng: np.random.Generator | int | None = None) -> IndexArray:
     """Retain up to ``capacity`` discoveries uniformly without replacement (C-thin)."""
     reject_guarded(discovery_idx, capacity, rng, context="uniform_thin")
-    cap = _non_bool_int(capacity, "capacity", minimum=0)
+    cap = as_non_bool_int(capacity, "capacity", minimum=0)
     raw = np.asarray(discovery_idx)
     if raw.ndim != 1:
         raise ValueError(f"discovery_idx must be 1D; got shape {raw.shape}.")
@@ -92,6 +157,71 @@ def uniform_thin(discovery_idx: ArrayLike, capacity: int, rng: np.random.Generat
     if idx.size <= cap:
         return idx
     return np.sort(np.asarray(make_rng(rng).choice(idx, size=cap, replace=False), dtype=np.intp))
+
+
+def bh_fcr_intervals(
+    cal_residuals: ArrayLike,
+    pred_means: ArrayLike,
+    pred_scales: ArrayLike,
+    selected_index: ArrayLike,
+    n_test: int,
+    q: float,
+) -> tuple[FloatArray, FloatArray]:
+    """Construct Benjamini-Yekutieli FCR-adjusted split-conformal intervals for selected units.
+
+    Note: Exact finite-sample FCR <= q holds when ``cal_residuals`` are independent of the
+    selection event ``selected_index`` (e.g., from a fresh calibration split). Reusing the same
+    calibration scores for both selection p-values and interval quantiles relies on approximate
+    independence (or large calibration size) across selection and interval construction.
+    """
+    reject_guarded(
+        cal_residuals,
+        pred_means,
+        pred_scales,
+        selected_index,
+        n_test,
+        q,
+        context="bh_fcr_intervals",
+    )
+    res = as_finite_1d(cal_residuals, "cal_residuals", non_negative=True)
+    means = as_finite_1d(pred_means, "pred_means")
+    scales = as_finite_1d(pred_scales, "pred_scales")
+    if means.size != scales.size:
+        raise ValueError(f"pred_means ({means.size}) and pred_scales ({scales.size}) must have equal length.")
+    if np.any(scales <= 0.0):
+        raise ValueError("pred_scales must be strictly positive.")
+
+    raw_sel = np.asarray(selected_index)
+    if raw_sel.ndim != 1:
+        raise ValueError(f"selected_index must be 1D; got shape {raw_sel.shape}.")
+    if raw_sel.dtype == np.bool_:
+        raise ValueError("selected_index must contain non-bool integer indices, not booleans.")
+    if raw_sel.size == 0:
+        sel = np.empty((0,), dtype=np.intp)
+    else:
+        if not np.issubdtype(raw_sel.dtype, np.integer):
+            raise TypeError("selected_index must contain integer indices.")
+        sel = np.asarray(raw_sel, dtype=np.intp)
+        if np.any((sel < 0) | (sel >= means.size)):
+            raise ValueError(f"selected_index entries must lie in [0, {means.size}).")
+        if np.unique(sel).size != sel.size:
+            raise ValueError("selected_index must contain unique indices.")
+
+    n_test_i = as_non_bool_int(n_test, "n_test", minimum=max(1, int(sel.size)))
+    q_f = validate_probability(q, "q", open_low=True, open_high=False)
+
+    if sel.size == 0:
+        return np.empty((0,), dtype=np.float64), np.empty((0,), dtype=np.float64)
+
+    alpha_fcr = min(1.0, q_f * float(sel.size) / float(n_test_i))
+    m = res.size
+    k = math.ceil((m + 1) * (1.0 - alpha_fcr))
+    if k > m:
+        half = np.full(sel.size, math.inf, dtype=np.float64)
+        return np.asarray(means[sel] - half, dtype=np.float64), np.asarray(means[sel] + half, dtype=np.float64)
+    q_fcr = 0.0 if k <= 0 else float(np.partition(res, k - 1)[k - 1])
+    half = q_fcr * scales[sel]
+    return np.asarray(means[sel] - half, dtype=np.float64), np.asarray(means[sel] + half, dtype=np.float64)
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,13 +258,22 @@ class BatchConformalSelector:
         self.rng = make_rng(rng)
         self._seen_units: set[Hashable] = set()
 
+    @property
+    def seen_units(self) -> frozenset[Hashable]:
+        """Read-only snapshot of unit IDs seen across non-duplicate splits."""
+        return frozenset(self._seen_units)
+
+    def reset_seen_units(self) -> None:
+        """Reset tracked unit IDs for controlled multi-experiment reuse."""
+        self._seen_units.clear()
+
     def split_batch(
         self, n_pool: int, *, cal_size: int | None = None, unit_ids: Sequence[Hashable] | None = None, allow_duplicate_units: bool = False
     ) -> BatchSplit:
         """Draw a uniform calibration subset and independent tie keys before seeing labels."""
         reject_guarded(n_pool, cal_size, unit_ids, allow_duplicate_units, context="split_batch")
-        n = _non_bool_int(n_pool, "n_pool", minimum=2)
-        m = min(max(1, round(self.cal_fraction * n)), n - 1) if cal_size is None else _non_bool_int(cal_size, "cal_size", minimum=1)
+        n = as_non_bool_int(n_pool, "n_pool", minimum=2)
+        m = min(max(1, round(self.cal_fraction * n)), n - 1) if cal_size is None else as_non_bool_int(cal_size, "cal_size", minimum=1)
         if m >= n:
             raise ValueError(f"cal_size must be < n_pool ({n}); got {m}.")
         checked_ids: tuple[Hashable, ...] | None = None
@@ -165,11 +304,11 @@ class BatchConformalSelector:
         reject_guarded(split, cal_labels, pred_means, pred_scales, threshold, capacity, strategy, minimize, context="select_after_cal")
         if strategy not in ("thin", "rank", "full"):
             raise ValueError(f"strategy must be 'thin', 'rank', or 'full'; got {strategy!r}.")
-        if isinstance(threshold, bool) or not math.isfinite(float(threshold)):
-            raise ValueError(f"threshold must be finite; got {threshold!r}.")
-        thresh = float(threshold)
+        thresh = as_finite_float(threshold, "threshold")
 
-        labels, means, scales = _as_finite_1d(cal_labels, "cal_labels"), _as_finite_1d(pred_means, "pred_means"), _as_finite_1d(pred_scales, "pred_scales")
+        labels = as_finite_1d(cal_labels, "cal_labels")
+        means = as_finite_1d(pred_means, "pred_means")
+        scales = as_finite_1d(pred_scales, "pred_scales")
         if means.size != split.pool_size or scales.size != split.pool_size:
             raise ValueError(f"pred_means and pred_scales must have length {split.pool_size}.")
         if labels.size != split.cal_index.size:
@@ -177,7 +316,7 @@ class BatchConformalSelector:
         if np.any(scales <= 0.0):
             raise ValueError("pred_scales must be strictly positive.")
 
-        cap = int(split.test_index.size) if capacity is None else _non_bool_int(capacity, "capacity", minimum=0)
+        cap = int(split.test_index.size) if capacity is None else as_non_bool_int(capacity, "capacity", minimum=0)
         cal_i, test_i = split.cal_index, split.test_index
         sign = -1.0 if minimize else 1.0
         pvalues = lexicographic_pvalues(
@@ -200,4 +339,13 @@ class BatchConformalSelector:
         )
 
 
-__all__ = ["BatchConformalSelector", "BatchSplit", "SelectionResult", "bh_select", "lexicographic_pvalues", "uniform_thin"]
+__all__ = [
+    "BatchConformalSelector",
+    "BatchSplit",
+    "SelectionResult",
+    "bh_fcr_intervals",
+    "bh_select",
+    "lexicographic_pvalues",
+    "uniform_thin",
+    "weighted_lexicographic_pvalues",
+]

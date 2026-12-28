@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use confloop in your research, please cite it using the metadata below."
 title: "confloop: Closed-Loop Conformal Prediction in Python"
-version: "0.1.0"
+version: "0.5.0"
 date-released: "2026-12-28"
 license: "MIT"
 repository-code: "https://github.com/Narden91/confloop"
@@ -14,3 +14,5 @@ keywords:
   - "false discovery rate"
   - "uncertainty quantification"
   - "adaptive control"
+  - "time series"
+  - "metrology"

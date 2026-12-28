@@ -9,10 +9,10 @@
 [![Core](https://img.shields.io/badge/core-NumPy%20%2B%20SciPy-013243?style=flat-square&logo=numpy&logoColor=white)](pyproject.toml)
 [![Typing](https://img.shields.io/badge/typing-mypy%20strict%20%7C%20PEP%20561-2A6DB2?style=flat-square)](pyproject.toml)
 [![Code Style](https://img.shields.io/badge/code%20style-ruff-D7FF64?style=flat-square&logo=ruff&logoColor=111111)](https://docs.astral.sh/ruff/)
-[![Version](https://img.shields.io/badge/version-0.1.0-0D9488?style=flat-square)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.5.0-0D9488?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-F59E0B?style=flat-square)](LICENSE)
 
-[Installation](#installation) • [Quickstart](#quickstart) • [Operators](#operators-at-a-glance) • [Examples](#usage-examples) • [Validity](#validity-boundaries) • [Docs](#documentation) • [API](#public-api) • [Citation](#citation)
+[Installation](#installation) • [Quickstart](#quickstart) • [Operators](#operators-at-a-glance) • [Examples](#usage-examples) • [Adapters](#optional-adapters) • [Validity](#validity-boundaries) • [Docs](#documentation) • [API](#public-api) • [Citation](#citation)
 
 </div>
 
@@ -20,35 +20,54 @@
 
 Standard split-conformal prediction assumes passive, exchangeable data. Closed-loop systems break that assumption through candidate selection, correlated rollouts, delayed labels, and distribution shift.
 
-`confloop` provides the core statistical operators for closed-loop uncertainty quantification in under 1,800 lines of strictly typed Python. Core installation depends only on `numpy>=1.26` and `scipy>=1.13`, with zero deep-learning or simulation dependencies.
+`confloop` provides strictly typed statistical operators for closed-loop uncertainty quantification in pure Python on top of `numpy>=1.26` and `scipy>=1.13`, with zero deep-learning or simulator dependencies in the core package.
 
 ```mermaid
 flowchart LR
-    A["Predictions & Pool / Stream"] --> B["selection.py (C-thin BH)"]
-    A --> C["mondrian.py (PAC Strata)"]
+    A["Predictions & Pool / Stream"] --> B["selection.py (C-thin BH, FCR)"]
+    A --> C["mondrian.py (PAC Strata, CQR)"]
     A --> D["tracking.py (Delayed Phase-ACI+)"]
     B --> E["cascade.py (BettingCUSUM + JCGM 106)"]
     C --> E
     D --> E
     E --> F["Decisions: Select / Accept / Backup / Defer"]
-    F -. "Disjoint Units, Causal Time, Isolated RNG" .-> G["metrics.py (Read-Only Diagnostics)"]
+    F -. "contracts.py (Disjoint Units, Causal Time, Isolated RNG)" .-> G["metrics.py (Read-Only Diagnostics)"]
+    H["adapters/ (Lazy: ribs, botorch, sklearn, torch)"] -.-> B
+    H -.-> C
+    H -.-> E
 ```
 
 ## Key Properties
 
-- **Minimal core footprint**: pure `NumPy` + `SciPy`, `py.typed` (PEP 561), `mypy --strict`, zero heavy core imports (`torch`, `scikit-learn`, `botorch`, `ribs`, `mujoco`).
-- **Explicit statistical contracts**: exact finite-sample FDR selection, PAC Beta-Binomial calibration, anytime-valid e-process alarms, delayed periodic quantile tracking, and JCGM 101/106 guard-band deferral.
-- **Built-in anti-leakage checks**: rejects duplicate or overlapping unit IDs, blocks lookahead timestamps in delayed tracking, and keeps diagnostic evaluation isolated from control state.
+- **Minimal core footprint**: pure `NumPy` + `SciPy`, `py.typed` (PEP 561), `mypy --strict`, zero heavy core imports (`torch`, `scikit-learn`, `botorch`, `ribs`, `mujoco`, `pandas`, `matplotlib`).
+- **Explicit statistical contracts**: finite-sample FDR selection & FCR intervals, $O(\log m)$ PAC Beta-Binomial calibration (symmetric and asymmetric signed residuals), anytime-valid e-process alarms, delayed periodic quantile tracking with `datetime64[ns]` precision, and JCGM 101/106 guard-band deferral.
+- **Built-in anti-leakage checks (`confloop.contracts`)**: rejects duplicate or overlapping unit IDs, blocks lookahead timestamps (`1 ns` exact `int64` resolution), recursively blocks `GuardedLabels` inside nested containers, and keeps diagnostic RNG streams isolated from control state.
+- **Lazy ecosystem adapters (`confloop.adapters`)**: optional wrappers for `pyribs`, `BoTorch`, `scikit-learn`, and `PyTorch` that never load third-party libraries unless explicitly called.
 
 > [!IMPORTANT]
 > `confloop` separates calibration guarantees by assumption class. Read [Validity Boundaries](#validity-boundaries) before picking an operator for production or benchmark runs.
 
 ## Installation
 
-Install from source with `pip` or `uv`:
+Install the core package (`numpy>=1.26`, `scipy>=1.13` only):
+
+```bash
+pip install confloop
+```
+
+Or install from source:
 
 ```bash
 pip install git+https://github.com/Narden91/confloop.git
+```
+
+Install optional ecosystem extras only when using `confloop.adapters`:
+
+```bash
+pip install "confloop[qd]"     # pyribs quality-diversity adapter
+pip install "confloop[bo]"     # BoTorch / GPyTorch / PyTorch Bayesian optimization adapter
+pip install "confloop[sk]"     # scikit-learn regressor adapter
+pip install "confloop[torch]"  # PyTorch ensemble & Mondrian tensor helpers
 ```
 
 For local development with tests, property checks, linting, and strict type checking:
@@ -65,15 +84,14 @@ Using `uv`:
 uv pip install -e ".[dev]"
 ```
 
-Optional ecosystem extras (`qd`, `bo`, `sk`, `torch`) are declared lazily in [`pyproject.toml`](pyproject.toml) and are never required to import or run core operators.
-
 ## Quickstart
 
 ```python
 import numpy as np
-from confloop import BatchConformalSelector, GuardBandDeferral
+from confloop import BatchConformalSelector, GuardBandDeferral, IsolatedRNGStreams
 
-rng = np.random.default_rng(42)
+streams = IsolatedRNGStreams.from_seed(42)
+rng = streams.calibrator
 
 # 1. Closed-loop conformal batch selection with exact C-thin capacity control
 selector = BatchConformalSelector(q=0.2, cal_fraction=0.5, rng=rng)
@@ -91,7 +109,9 @@ res = selector.select_after_cal(
 )
 
 # 2. JCGM 101/106 conformity deferral without 1/sqrt(T) shrinkage
-guard = GuardBandDeferral(tolerance_low=-1.0, tolerance_high=1.0, u_ref=0.05, min_tur=4.0)
+guard = GuardBandDeferral(
+    tolerance_low=-1.0, tolerance_high=1.0, u_ref=0.05, min_tur=4.0, w_guard=0.05
+)
 decision = guard.decide(lower=-0.4, upper=0.6, u_ai=0.25)
 
 print(f"selected={res.selected_index.tolist()}, decision={decision.decision}, TUR={decision.tur:.1f}")
@@ -101,18 +121,62 @@ print(f"selected={res.selected_index.tolist()}, decision={decision.decision}, TU
 
 | Operator | Module | Problem Addressed | Core Method |
 | :--- | :--- | :--- | :--- |
-| `BatchConformalSelector` | `confloop.selection` | Candidate selection under a fixed batch capacity | Role-randomized split, lexicographic p-values, BH selection, `C-thin` uniform thinning |
-| `MondrianHorizonCalibrator` | `confloop.mondrian` | Correlated multi-step rollouts and heteroscedastic regimes | Unit-isolated Mondrian strata, PAC Beta-Binomial quantiles, calibration-only spread scaling |
-| `DelayBlockTracker` | `confloop.tracking` | Periodic series with delayed feedback `K` | Unclipped `Phase-ACI+` quantile tracking with shrunk geometric phase scales |
-| `CalSelectPlus` & `MatchedClockControls` | `confloop.tracking` | Selecting calendar granularity without lookahead | Chronological Winkler-loss selection and zero-parameter clock baselines (`coarse`, `T`, `week_phase_2T`) |
-| `ConformalCascadeGate` | `confloop.cascade` | Online shift detection and conformity routing | `BettingCUSUM` e-process martingale paired with `GuardBandDeferral` (JCGM 101/106) |
-| Diagnostic Metrics | `confloop.metrics` | Statistical evaluation of closed-loop runs | Beta-Binomial check, Winkler score, FDP/FCR, tie-averaged AURC, moving-block bootstrap CI, Holm-Bonferroni |
+| `BatchConformalSelector`, `weighted_lexicographic_pvalues`, `bh_fcr_intervals` | `confloop.selection` | Candidate selection under batch capacity & selective intervals | Role-randomized split, $O((m+n)\log(m+n))$ `lexsort` p-values, BH selection, `C-thin` thinning, BY FCR intervals |
+| `MondrianHorizonCalibrator`, `pac_beta_binomial_quantile` | `confloop.mondrian` | Correlated multi-step rollouts and heteroscedastic regimes | Unit-isolated Mondrian strata, $O(\log m)$ `betainc` PAC quantiles, symmetric/asymmetric CQR, versioned JSON `to_dict`/`from_dict` |
+| `DelayBlockTracker` | `confloop.tracking` | Periodic series with delayed feedback `K` | Unclipped `Phase-ACI+`, exact `datetime64[ns]` `int64` timestamps, bounded `max_pending` & `expire_before`, `timestamp_tol` |
+| `CalSelectPlus`, `MatchedClockControls`, `weighted_conformal_quantile` | `confloop.tracking` | Calendar granularity selection & weighted quantiles | Multi-fold chronological Winkler selection, zero-parameter clock baselines, chunk-vectorized weighted conformal quantile |
+| `BettingCUSUM`, `GuardBandDeferral`, `ConformalCascadeGate` | `confloop.cascade` | Online shift detection and conformity routing | Multi-`kappa` / `page_cusum` e-processes with `state_dict`, JCGM 101/106 `w_guard`, `decide_batch`, `welch_satterthwaite_df` |
+| Anti-leakage & RNG contracts | `confloop.contracts` | Data leakage, lookahead, and RNG cross-talk | `GuardedLabels`, recursive `reject_guarded`, `check_disjoint_units`, `check_chronological_timestamps`, `IsolatedRNGStreams` |
+| Diagnostic Metrics | `confloop.metrics` | Statistical evaluation of closed-loop runs | Beta-Binomial check, Winkler score, pinball loss, worst-group coverage, FDP/FCR, AURC, circular MBB CI, Holm–Bonferroni |
 
 ## Usage Examples
 
-### 1. Episode-Isolated Mondrian PAC Calibration
+Runnable pure NumPy/SciPy scripts and scaling benchmarks also live in [`examples/`](examples/):
+
+- [`examples/01_batch_selection_qd_bo.py`](examples/01_batch_selection_qd_bo.py) — `C-thin` vs `C-rank`, weighted p-values, and FCR intervals
+- [`examples/02_mondrian_pac_rollout.py`](examples/02_mondrian_pac_rollout.py) — Asymmetric Mondrian PAC calibration and JSON round-trip
+- [`examples/03_delayed_periodic_tracking.py`](examples/03_delayed_periodic_tracking.py) — Online `datetime64[ns]` delayed tracking, bounded queue, and `CalSelectPlus`
+- [`examples/04_cascade_metrology_deferral.py`](examples/04_cascade_metrology_deferral.py) — Multi-`kappa` / Page-CUSUM detection and JCGM 106 `w_guard` routing
+- [`examples/bench_core.py`](examples/bench_core.py) — Core runtime and memory scaling benchmark
+
+### 1. Batch Selection & Selective FCR Intervals
 
 ```python
+import numpy as np
+from confloop import BatchConformalSelector, bh_fcr_intervals, weighted_lexicographic_pvalues
+
+rng = np.random.default_rng(123)
+pred_means = rng.normal(loc=-0.4, scale=1.4, size=80)
+pred_scales = np.full(80, 0.3)
+
+selector = BatchConformalSelector(q=0.15, cal_fraction=0.5, rng=rng)
+split = selector.split_batch(n_pool=80, unit_ids=[f"cand_{i}" for i in range(80)])
+cal_labels = pred_means[split.cal_index] + rng.normal(scale=0.3, size=split.cal_index.size)
+
+res = selector.select_after_cal(
+    split,
+    cal_labels=cal_labels,
+    pred_means=pred_means,
+    pred_scales=pred_scales,
+    threshold=0.0,
+    capacity=8,
+    strategy="thin",
+    minimize=True,
+)
+fresh_res = np.abs(rng.normal(scale=0.3, size=60)) / 0.3
+lo_fcr, hi_fcr = bh_fcr_intervals(
+    fresh_res, pred_means, pred_scales, res.selected_index, n_test=int(split.test_index.size), q=0.15
+)
+p_w = weighted_lexicographic_pvalues(
+    np.array([0.2, 0.5, 1.1]), np.array([0.4, 0.9]), np.array([1.0, 1.5, 0.8]), np.array([1.0, 1.2]), rng=rng
+)
+print(f"selected={res.selected_index.size}, fcr_shape={lo_fcr.shape}, p_w={p_w.round(3).tolist()}")
+```
+
+### 2. Episode-Isolated Mondrian PAC Calibration (Asymmetric + JSON)
+
+```python
+import json
 import numpy as np
 from confloop import MondrianHorizonCalibrator, pac_beta_binomial_quantile
 
@@ -122,7 +186,7 @@ n_cal, n_test = 240, 120
 cal = MondrianHorizonCalibrator(n_strata=4, alpha=0.10, delta=0.10, min_stratum_size=40)
 pred_cal = rng.normal(size=n_cal)
 spread_cal = rng.uniform(0.5, 1.5, size=n_cal)
-y_cal = pred_cal + spread_cal * rng.normal(scale=0.8, size=n_cal)
+y_cal = pred_cal + spread_cal * (rng.exponential(scale=0.7, size=n_cal) - 0.35)
 
 table = cal.fit_horizon(
     horizon=1,
@@ -130,123 +194,158 @@ table = cal.fit_horizon(
     target_returns=y_cal,
     raw_spreads=spread_cal,
     unit_ids=[f"ep_cal_{i}" for i in range(n_cal)],
+    signed_residuals=True,
 )
+restored = MondrianHorizonCalibrator.from_dict(json.loads(json.dumps(cal.to_dict(include_unit_ids=True))))
 
 pred_test = rng.normal(size=n_test)
 spread_test = rng.uniform(0.5, 1.5, size=n_test)
-y_test = pred_test + spread_test * rng.normal(scale=0.8, size=n_test)
+y_test = pred_test + spread_test * (rng.exponential(scale=0.7, size=n_test) - 0.35)
 test_ids = [f"ep_test_{i}" for i in range(n_test)]
 
-lo, hi = cal.predict_interval(1, pred_test, spread_test, unit_ids=test_ids)
-per_stratum = cal.stratum_coverage(1, pred_test, y_test, spread_test, unit_ids=test_ids)
+lo, hi = restored.predict_interval(1, pred_test, spread_test, unit_ids=test_ids)
+per_stratum = restored.stratum_coverage(1, pred_test, y_test, spread_test, unit_ids=test_ids)
 q_pac = pac_beta_binomial_quantile(np.abs(y_cal - pred_cal), alpha=0.10, delta=0.05)
 
-print(f"strata={table.num_strata}, min_cov={min(per_stratum.values()):.3f}, q_pac={q_pac:.3f}")
+print(f"strata={table.num_strata}, asym={table.asymmetric}, min_cov={min(per_stratum.values()):.3f}, q_pac={q_pac:.3f}")
 ```
 
-### 2. Delayed-Feedback Periodic Tracking (`Phase-ACI+`)
+### 3. Delayed-Feedback Periodic Tracking (`Phase-ACI+` & `datetime64[ns]`)
 
 ```python
 import numpy as np
-from confloop import DelayBlockTracker
+from confloop import CalSelectPlus, DelayBlockTracker
 
 rng = np.random.default_rng(11)
 n = 960
-t = np.arange(n, dtype=np.float64)
+ts = np.datetime64("2026-06-01T00:00:00", "ns") + np.arange(n, dtype="timedelta64[h]").astype("timedelta64[ns]")
 phases = np.arange(n) % 24
 scale = 0.25 + 2.5 * np.sin(2.0 * np.pi * phases / 24.0) ** 2
 residuals = np.abs(rng.normal(scale=scale))
 
-tracker = DelayBlockTracker(alpha=0.10, period=24, eta_blk=0.30)
-tracker.fit_scale(residuals[:480], phases[:480], fit_timestamps=t[:480])
-tracker.calibrate(residuals[480:720], phases[480:720], cal_timestamps=t[480:720])
+tracker = DelayBlockTracker(alpha=0.10, period=24, eta_blk=0.30, max_pending=48)
+tracker.fit_scale(residuals[:480], phases[:480], fit_timestamps=ts[:480])
+tracker.calibrate(residuals[480:720], phases[480:720], cal_timestamps=ts[480:720])
 
 half_widths, diag = tracker.track(
-    residuals[720:], phases[720:], origins=t[720:], horizon=24
+    residuals[720:], phases[720:], origins=ts[720:], horizon=np.timedelta64(24, "h")
 )
-print(f"granularity={diag['selected_granularity']}, cov={diag['interval_cov']:.3f}, mean_hw={half_widths.mean():.3f}")
+cv_sel = CalSelectPlus(alpha=0.10, period=24).fit(residuals[:720], phases[:720], timestamps=ts[:720], n_folds=3)
+print(
+    f"granularity={diag['selected_granularity']}, cv={cv_sel.selected_method_}, "
+    f"cov={diag['interval_cov']:.3f}, mean_hw={half_widths.mean():.3f}"
+)
 ```
 
-### 3. Shift Detection and Three-Tier Conformity Routing
-
-```python
-from confloop import ConformalCascadeGate, GuardBandDeferral
-from confloop.cascade import BettingCUSUM
-
-cusum = BettingCUSUM(alpha=0.05, kappa=0.5)
-guard = GuardBandDeferral(tolerance_low=0.0, tolerance_high=10.0, u_ref=0.1, min_tur=4.0)
-router = ConformalCascadeGate(cusum=cusum, guard_band=guard, confirm_windows=2)
-
-# Nominal interval inside [0.0, 10.0] with TUR = 0.5 / 0.1 = 5.0 -> fast tier
-out_ok = router.route(p_value=0.45, interval=(2.0, 4.0), u_ai=0.5)
-# Interval straddling upper tolerance 10.0 -> slow/human deferral tier
-out_defer = router.route(p_value=0.40, interval=(9.2, 10.6), u_ai=0.5)
-
-print(out_ok.tier, out_ok.reason, "|", out_defer.tier, out_defer.reason)
-```
-
-### 4. Evaluation Metrics
+### 4. Shift Detection and Three-Tier Conformity Routing
 
 ```python
 import numpy as np
+from confloop import ConformalCascadeGate, GuardBandDeferral
+from confloop.cascade import BettingCUSUM, welch_satterthwaite_df
+
+cusum = BettingCUSUM(alpha=0.05, kappa=(0.25, 0.5, 0.75), mode="mixture")
+guard = GuardBandDeferral(
+    tolerance_low=0.0, tolerance_high=10.0, u_ref=0.1, min_tur=4.0, w_guard=0.15
+)
+router = ConformalCascadeGate(cusum=cusum, guard_band=guard, confirm_windows=2)
+
+out_ok = router.route(p_value=0.45, interval=(2.0, 4.0), u_ai=0.5)
+out_defer = router.route(p_value=0.40, interval=(9.2, 10.6), u_ai=0.5)
+batch = guard.decide_batch(np.array([2.0, 9.2]), np.array([4.0, 10.6]), u_ai=0.5)
+nu_eff = welch_satterthwaite_df([0.06, 0.08], [10.0, np.inf])
+
+print(f"{out_ok.tier}/{out_ok.reason} | {out_defer.tier}/{out_defer.reason} | batch={batch['decisions'].tolist()} | nu_eff={nu_eff:.1f}")
+```
+
+### 5. Evaluation Metrics & Anti-Leakage Contracts
+
+```python
+import numpy as np
+from confloop import GuardedLabels
 from confloop.metrics import (
     aurc,
     beta_binomial_coverage_check,
     holm_bonferroni,
     moving_block_bootstrap_ci,
+    pinball_loss,
     winkler_score,
+    worst_group_coverage,
 )
 
 rng = np.random.default_rng(3)
 y_hat = rng.normal(size=200)
 spread = rng.uniform(0.6, 1.4, size=200)
-y = y_hat + spread * rng.normal(size=200)
+y = GuardedLabels(y_hat + spread * rng.normal(size=200), tag="held_out_eval")
 lo, hi = y_hat - 1.65 * spread, y_hat + 1.65 * spread
-covered = (y >= lo) & (y <= hi)
+covered = (y.reveal_for_metrics() >= lo) & (y.reveal_for_metrics() <= hi)
+groups = np.where(y_hat >= 0.0, "high", "low")
 
 bb = beta_binomial_coverage_check(covered, n_cal=200, alpha=0.10)
 scores = winkler_score(y, lo, hi, alpha=0.10)
-mean_w, ci_lo, ci_hi = moving_block_bootstrap_ci(scores, block_len=16, n_boot=500, rng=rng)
+pb = pinball_loss(y, hi, tau=0.95)
+wg = worst_group_coverage(covered, groups, min_group_size=20)
+mean_w, ci_lo, ci_hi = moving_block_bootstrap_ci(scores, block_len=16, n_boot=500, rng=rng, circular=True)
 risk_area = aurc(risks=(~covered).astype(float), scores=hi - lo)
 adj_p = holm_bonferroni([0.01, 0.04, 0.20])
 
-print(f"within_band={bb['within_band']}, winkler={mean_w:.2f} [{ci_lo:.2f}, {ci_hi:.2f}], aurc={risk_area:.4f}, p_adj={adj_p.round(3).tolist()}")
+print(
+    f"within_band={bb['within_band']}, worst_grp={wg['worst_coverage']:.3f}, "
+    f"winkler={mean_w:.2f} [{ci_lo:.2f}, {ci_hi:.2f}], pinball={pb.mean():.3f}, "
+    f"aurc={risk_area:.4f}, p_adj={adj_p.round(3).tolist()}"
+)
 ```
+
+## Optional Adapters
+
+`confloop.adapters` provides four lazy integration wrappers matching the extras in [`pyproject.toml`](pyproject.toml). Importing `confloop` or `confloop.adapters` never imports any external ML or simulation library; optional packages are loaded only when an adapter method or helper is called:
+
+| Extra | Module | Entry Points | Purpose |
+| :--- | :--- | :--- | :--- |
+| `confloop[qd]` | `confloop.adapters.ribs` | `ConformalRibsSelector` | Unit-isolated `BatchConformalSelector` wrapper for `pyribs` `Scheduler.ask()` / `tell()` loops |
+| `confloop[bo]` | `confloop.adapters.botorch` | `BoTorchConformalSelector`, `botorch_posterior_select` | Detaches `BoTorch` posterior mean/variance tensors to 1D NumPy for `C-thin` selection |
+| `confloop[sk]` | `confloop.adapters.sklearn` | `ConformalSklearnRegressor` | Pairs scikit-learn regressors with `MondrianHorizonCalibrator` and optional `GuardBandDeferral` |
+| `confloop[torch]` | `confloop.adapters.torch` | `torch_ensemble_guard`, `torch_mondrian_intervals` | Evaluates JCGM 101/106 ensemble guards (without $1/\sqrt{T}$ shrinkage) and device/dtype-preserving Mondrian intervals |
 
 ## Validity Boundaries
 
 | Operator / Function | Guarantee Class | Required Assumptions & Scope |
 | :--- | :--- | :--- |
 | `BatchConformalSelector` (`strategy="thin"`) | Finite-sample exact | Conditional FDR `<= q` given past rounds under exchangeable batch scores; uniform thinning keeps validity when discoveries exceed capacity. |
+| `weighted_lexicographic_pvalues` | Finite-sample weighted | Super-uniform conformal p-values under exact likelihood-ratio weights (`sum(weights_cal) > 0`). |
+| `bh_fcr_intervals` | Selective FCR | Benjamini–Yekutieli FCR `<= q` when `cal_residuals` are independent of the selection event `selected_index`. |
 | `BatchConformalSelector` (`strategy="rank"`) | Negative control (invalid) | Ranking discoveries by predicted score breaks exchangeability when capacity binds and can exceed `q`. |
 | `pac_beta_binomial_quantile` & `MondrianHorizonCalibrator` | Finite-sample PAC | Training-conditional coverage `>= 1 - alpha` with probability `>= 1 - delta` on independent calibration units; returns `+inf` if a stratum cannot certify `(alpha, delta)`. |
 | `weighted_conformal_quantile` | Finite-sample weighted | Weighted split-conformal coverage bound with exact total-variation shift term (Barber et al., 2023). |
-| `BettingCUSUM` | Anytime-valid e-process | Ville's inequality bounds null false-alarm rate at `<= alpha` across arbitrary optional stopping times under i.i.d. uniform p-values. |
+| `BettingCUSUM` | Anytime-valid e-process / ARL | `mode="mixture"` satisfies Ville's inequality (`P(exists t: M_t >= 1/alpha) <= alpha`) including multi-`kappa` mixtures; `mode="page_cusum"` provides sequential `ARL >= 1/alpha` control. |
 | `DelayBlockTracker` (`Phase-ACI+`) | Shift-tolerant asymptotic | Tracks nonstationary periodic series under feedback delay `K`, targeting `O(1 / N_eff)` coverage error rather than finite-sample exactness. |
-| `GuardBandDeferral` | Metrology rule (JCGM 101/106) | Classifies intervals against `[T_L, T_U]` without `1/sqrt(T)` or `1/sqrt(n_cal)` shrinkage; TUR assumes valid `u_ai` and `u_ref`. |
+| `GuardBandDeferral` | Metrology rule (JCGM 101/106) | Classifies intervals against `[T_L, T_U]` with `w_guard` without `1/sqrt(T)` or `1/sqrt(n_cal)` shrinkage; TUR assumes valid `u_ai` and `u_ref`. |
 
 ## Public API
 
 Top-level imports from `confloop`:
 
 - **Classes**: `BatchConformalSelector`, `MondrianHorizonCalibrator`, `DelayBlockTracker`, `CalSelectPlus`, `GuardBandDeferral`, `ConformalCascadeGate`
-- **Functions**: `bh_select`, `uniform_thin`, `pac_beta_binomial_quantile`, `weighted_conformal_quantile`
-- **Metadata**: `__version__`
+- **Contracts**: `GuardedLabels`, `IsolatedRNGStreams`, `LeakageError`
+- **Functions**: `bh_select`, `uniform_thin`, `weighted_lexicographic_pvalues`, `bh_fcr_intervals`, `pac_beta_binomial_quantile`, `weighted_conformal_quantile`
+- **Metadata**: `__version__` (`"0.5.0"`)
 
-Additional submodule symbols:
+Additional submodule exports:
 
-- `confloop.selection`: `lexicographic_pvalues`, `BatchSplit`, `SelectionResult`
+- `confloop.contracts`: `GuardedLabels`, `IsolatedRNGStreams`, `LeakageError`, `check_chronological_timestamps`, `check_disjoint_units`, `reject_guarded`
+- `confloop.selection`: `lexicographic_pvalues`, `weighted_lexicographic_pvalues`, `bh_fcr_intervals`, `BatchSplit`, `SelectionResult`
 - `confloop.mondrian`: `MondrianTable`
 - `confloop.tracking`: `MatchedClockControls`
-- `confloop.cascade`: `BettingCUSUM`, `GuardDecision`, `CascadeDecision`
-- `confloop.metrics`: `beta_binomial_coverage_check`, `winkler_score`, `fdp_fcr`, `aurc`, `moving_block_bootstrap_ci`, `holm_bonferroni`
+- `confloop.cascade`: `BettingCUSUM`, `GuardDecision`, `CascadeDecision`, `welch_satterthwaite_df`
+- `confloop.metrics`: `beta_binomial_coverage_check`, `winkler_score`, `pinball_loss`, `fdp_fcr`, `worst_group_coverage`, `aurc`, `moving_block_bootstrap_ci`, `holm_bonferroni`
+- `confloop.adapters`: `ribs`, `botorch`, `sklearn`, `torch` (lazy submodules)
 
 ## Documentation
 
 Detailed guides and architecture notes live in [`docs/`](docs/index.md):
 
 - [Documentation Home](docs/index.md) — Closed-loop failure modes and operator selection table.
-- [Architecture](docs/architecture.md) — Package layout, module dependency graph, immutability, and isolation checks.
+- [Architecture](docs/architecture.md) — Package layout, module dependency graph, immutability, lazy adapters, and isolation checks.
 - [Operators Guide](docs/operators.md) — Mathematical definitions and runnable examples for `selection`, `mondrian`, `tracking`, and `cascade`.
 - [Validity Boundaries](docs/validity.md) — Guarantee tiers, required assumptions, negative controls, and JCGM 101/106 rules.
 - [Metrics & Anti-Leakage Contracts](docs/metrics-and-contracts.md) — Read-only diagnostic functions and runtime leakage guards.
@@ -262,11 +361,12 @@ mypy --strict src/confloop
 pytest -q
 ```
 
-The test suite covers Hypothesis property checks over 500 exchangeable batches (`C-thin` vs `C-rank` negative control), 1,000-draw Monte Carlo checks for `pac_beta_binomial_quantile`, delayed tracking under heavy periodic shifts (`K in {1, 24, 96}`), anytime-valid optional stopping up to `t = 2000`, anti-leakage checks, and subprocess import isolation blocking heavy optional dependencies.
+The test suite covers Hypothesis property checks across all modules (`C-thin` vs `C-rank` negative control, invariants in `mondrian`, `tracking`, `cascade`, and `metrics`), 1,000-draw Monte Carlo checks for `pac_beta_binomial_quantile`, `datetime64[ns]` 1-ns precision and bounded queues under delayed periodic shifts, multi-`kappa` / Page-CUSUM shift detection, adversarial numerical edge cases, lazy adapter mocks, anti-leakage checks, and subprocess import isolation blocking heavy optional dependencies.
 
 ## References
 
 - Benjamini, Y., & Hochberg, Y. (1995). Controlling the false discovery rate: a practical and powerful approach to multiple testing. *Journal of the Royal Statistical Society: Series B*.
+- Benjamini, Y., & Yekutieli, D. (2005). False discovery rate–adjusted multiple confidence intervals for selected parameters. *Journal of the American Statistical Association*.
 - Jin, Y., & Candès, E. J. (2023). Selection by prediction with conformal p-values. *Journal of Machine Learning Research*.
 - Vovk, V. (2012). Conditional validity of inductive conformal predictors. *Asian Conference on Machine Learning (ACML)*.
 - Barber, R. F., Candès, E. J., Ramdas, A., & Tibshirani, R. J. (2023). Conformal prediction beyond exchangeability. *The Annals of Statistics*.
@@ -275,6 +375,7 @@ The test suite covers Hypothesis property checks over 500 exchangeable batches (
 - JCGM 101:2008. *Evaluation of measurement data — Propagation of distributions using a Monte Carlo method*. BIPM.
 - JCGM 106:2012. *Evaluation of measurement data — The role of measurement uncertainty in conformity assessment*. BIPM.
 - Künsch, H. R. (1989). The jackknife and the bootstrap for general stationary observations. *The Annals of Statistics*.
+- Politis, D. N., & Romano, J. P. (1992). A circular block-resampling procedure for stationary data. *Exploring the Limits of Bootstrap*.
 - Holm, S. (1979). A simple sequentially rejective multiple test procedure. *Scandinavian Journal of Statistics*.
 
 ## Citation
@@ -285,7 +386,7 @@ Citation metadata is provided in [`CITATION.cff`](CITATION.cff):
 @software{nardone2026confloop,
   author  = {Nardone, Emanuele},
   title   = {confloop: Closed-Loop Conformal Prediction in Python},
-  version = {0.1.0},
+  version = {0.5.0},
   year    = {2026},
   license = {MIT},
   url     = {https://github.com/Narden91/confloop}

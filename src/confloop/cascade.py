@@ -3,61 +3,196 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 
-from confloop._contracts import reject_guarded, validate_probability
+from confloop._contracts import (
+    as_finite_1d,
+    as_finite_float,
+    as_non_bool_int,
+    reject_guarded,
+    validate_probability,
+)
 
 
-def _as_float(value: Any, name: str, *, allow_inf: bool = False) -> float:
-    reject_guarded(value, context=name)
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a real number, not bool.")
-    val = float(value)
-    if math.isnan(val) or (not allow_inf and math.isinf(val)):
-        raise ValueError(f"{name} must be finite; got {value!r}." if not allow_inf else f"{name} cannot be NaN.")
-    return val
+def _normalize_kappas(kappa: float | Sequence[float]) -> tuple[float, ...]:
+    reject_guarded(kappa, context="kappa")
+    if isinstance(kappa, (str, bytes)):
+        raise TypeError("kappa must be a float or sequence of floats, not str/bytes.")
+    if isinstance(kappa, Sequence):
+        if len(kappa) == 0:
+            raise ValueError("kappa sequence must be non-empty.")
+        return tuple(validate_probability(k, "kappa") for k in kappa)
+    return (validate_probability(kappa, "kappa"),)
 
 
 class BettingCUSUM:
-    """Anytime-valid conformal e-process martingale with reserve allocation."""
+    """Anytime-valid conformal e-process martingale or Page-CUSUM e-detector."""
 
-    def __init__(self, alpha: float = 0.05, *, kappa: float = 0.5, bet_fraction: float = 1.0, p_floor: float = 1e-4) -> None:
-        reject_guarded(alpha, kappa, bet_fraction, p_floor, context="BettingCUSUM.__init__")
+    def __init__(
+        self,
+        alpha: float = 0.05,
+        *,
+        kappa: float | Sequence[float] = 0.5,
+        bet_fraction: float = 1.0,
+        p_floor: float = 1e-4,
+        mode: Literal["mixture", "page_cusum"] = "mixture",
+    ) -> None:
+        reject_guarded(alpha, kappa, bet_fraction, p_floor, mode, context="BettingCUSUM.__init__")
+        if mode not in ("mixture", "page_cusum"):
+            raise ValueError(f"mode must be 'mixture' or 'page_cusum'; got {mode!r}.")
         self.alpha = validate_probability(alpha, "alpha")
-        self.kappa = validate_probability(kappa, "kappa")
+        self._kappas = _normalize_kappas(kappa)
         self.bet_fraction = validate_probability(bet_fraction, "bet_fraction", open_high=False)
         self.p_floor = validate_probability(p_floor, "p_floor")
+        self.mode: Literal["mixture", "page_cusum"] = mode
         self._threshold = 1.0 / self.alpha
-        self._reserve, self._budget, self._wealth, self._steps = 0.0, 1.0, 1.0, 0
+        n_k = len(self._kappas)
+        self._reserves: list[float] = [0.0] * n_k
+        self._budgets: list[float] = [1.0] * n_k
+        self._wealths: list[float] = [1.0] * n_k
+        self._wealth = 1.0
+        self._steps = 0
 
     def reset(self) -> None:
-        """Reset martingale state to M_0 = R_0 + B_0 = 1."""
-        self._reserve, self._budget, self._wealth, self._steps = 0.0, 1.0, 1.0, 0
+        """Reset e-process state to M_0 = 1 across all mixture components."""
+        n_k = len(self._kappas)
+        self._reserves = [0.0] * n_k
+        self._budgets = [1.0] * n_k
+        self._wealths = [1.0] * n_k
+        self._wealth = 1.0
+        self._steps = 0
 
     def update(self, p_value: float) -> bool:
         """Ingest one conformal p-value in [0, 1] and return whether wealth >= 1/alpha."""
         p = validate_probability(p_value, "p_value", open_low=False, open_high=False)
         self._steps += 1
-        pi_t = 1.0 / (self._steps * (self._steps + 1))
-        e_t = (1.0 - self.bet_fraction) + self.bet_fraction * self.kappa * (max(p, self.p_floor) ** (self.kappa - 1.0))
-        self._reserve = (self._reserve + pi_t) * e_t
-        self._budget = 1.0 / (self._steps + 1)
-        self._wealth = self._reserve + self._budget
+        p_eff = max(p, self.p_floor)
+        if self.mode == "mixture":
+            pi_t = 1.0 / (self._steps * (self._steps + 1))
+            budget_t = 1.0 / (self._steps + 1)
+            for idx, k in enumerate(self._kappas):
+                e_t = (1.0 - self.bet_fraction) + self.bet_fraction * k * (p_eff ** (k - 1.0))
+                self._reserves[idx] = (self._reserves[idx] + pi_t) * e_t
+                self._budgets[idx] = budget_t
+                self._wealths[idx] = self._reserves[idx] + budget_t
+        else:
+            for idx, k in enumerate(self._kappas):
+                e_t = (1.0 - self.bet_fraction) + self.bet_fraction * k * (p_eff ** (k - 1.0))
+                self._wealths[idx] = max(1.0, self._wealths[idx]) * e_t
+        self._wealth = math.fsum(self._wealths) / len(self._wealths)
         return self.alarm
 
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize BettingCUSUM hyperparameters and e-process state to JSON-safe primitives."""
+        return {
+            "alpha": self.alpha,
+            "kappas": list(self._kappas),
+            "bet_fraction": self.bet_fraction,
+            "p_floor": self.p_floor,
+            "mode": self.mode,
+            "steps": self._steps,
+            "reserves": list(self._reserves),
+            "budgets": list(self._budgets),
+            "wealths": list(self._wealths),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore BettingCUSUM hyperparameters and e-process state from ``state_dict()``."""
+        reject_guarded(state, context="BettingCUSUM.load_state_dict")
+        if not isinstance(state, Mapping):
+            raise TypeError(f"state must be a Mapping; got {type(state).__name__}.")
+        required = {
+            "alpha",
+            "kappas",
+            "bet_fraction",
+            "p_floor",
+            "mode",
+            "steps",
+            "reserves",
+            "budgets",
+            "wealths",
+        }
+        missing = required.difference(state.keys())
+        if missing:
+            raise KeyError(f"Missing keys in BettingCUSUM state_dict: {sorted(missing)}")
+
+        mode = state["mode"]
+        if mode not in ("mixture", "page_cusum"):
+            raise ValueError(f"mode must be 'mixture' or 'page_cusum'; got {mode!r}.")
+        alpha = validate_probability(state["alpha"], "alpha")
+        kappas = _normalize_kappas(state["kappas"])
+        bet_fraction = validate_probability(state["bet_fraction"], "bet_fraction", open_high=False)
+        p_floor = validate_probability(state["p_floor"], "p_floor")
+        steps = as_non_bool_int(state["steps"], "steps", minimum=0)
+
+        n_k = len(kappas)
+        parsed: dict[str, list[float]] = {}
+        for key in ("reserves", "budgets", "wealths"):
+            raw_seq = state[key]
+            if isinstance(raw_seq, (str, bytes)) or not isinstance(raw_seq, Sequence):
+                raise TypeError(f"{key} must be a sequence of floats.")
+            if len(raw_seq) != n_k:
+                raise ValueError(f"{key} length ({len(raw_seq)}) must match len(kappas) ({n_k}).")
+            parsed[key] = [as_finite_float(v, key, non_negative=True) for v in raw_seq]
+
+        self.alpha = alpha
+        self._kappas = kappas
+        self.bet_fraction = bet_fraction
+        self.p_floor = p_floor
+        self.mode = mode
+        self._threshold = 1.0 / alpha
+        self._steps = steps
+        self._reserves = parsed["reserves"]
+        self._budgets = parsed["budgets"]
+        self._wealths = parsed["wealths"]
+        self._wealth = math.fsum(self._wealths) / n_k
+
     @property
-    def wealth(self) -> float: return self._wealth
+    def kappas(self) -> tuple[float, ...]:
+        return self._kappas
+
     @property
-    def threshold(self) -> float: return self._threshold
+    def kappa(self) -> float:
+        return self._kappas[0]
+
     @property
-    def alarm(self) -> bool: return self._wealth >= self._threshold
+    def wealth(self) -> float:
+        return self._wealth
+
     @property
-    def steps(self) -> int: return self._steps
+    def threshold(self) -> float:
+        return self._threshold
+
+    @property
+    def alarm(self) -> bool:
+        return self._wealth >= self._threshold
+
+    @property
+    def steps(self) -> int:
+        return self._steps
+
+
+def welch_satterthwaite_df(u_components: ArrayLike, nu_components: ArrayLike) -> float:
+    """Compute Welch-Satterthwaite effective degrees of freedom (JCGM 100 / GUM G.2b)."""
+    reject_guarded(u_components, nu_components, context="welch_satterthwaite_df")
+    u = as_finite_1d(u_components, "u_components", non_negative=True)
+    nu = np.asarray(nu_components, dtype=np.float64)
+    if nu.ndim != 1 or nu.size != u.size or np.any(np.isnan(nu)) or np.any(nu <= 0.0):
+        raise ValueError("nu_components must be a 1D array of positive numbers (or +inf) matching u_components.")
+    u_max = float(np.max(u))
+    if u_max <= 0.0:
+        raise ValueError("At least one uncertainty component in u_components must be strictly positive.")
+    r = u / u_max
+    r_sq_sum = float(np.sum(r * r))
+    denom = float(np.sum(np.where(np.isinf(nu), 0.0, (r**4) / nu)))
+    if denom == 0.0:
+        return math.inf
+    return (r_sq_sum * r_sq_sum) / denom
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,32 +213,42 @@ class GuardBandDeferral:
     """JCGM 101/106 tolerance guard-band conformity gate without 1/sqrt(T) shrinkage."""
 
     def __init__(
-        self, tolerance_low: float, tolerance_high: float, *, u_ref: float = 0.0,
-        propagate_u_ref: bool = False, ref_coverage_factor: float = 1.96, min_tur: float | None = None,
+        self,
+        tolerance_low: float,
+        tolerance_high: float,
+        *,
+        u_ref: float = 0.0,
+        propagate_u_ref: bool = False,
+        ref_coverage_factor: float = 1.96,
+        min_tur: float | None = None,
+        w_guard: float = 0.0,
     ) -> None:
-        lo, hi = _as_float(tolerance_low, "tolerance_low", allow_inf=True), _as_float(tolerance_high, "tolerance_high", allow_inf=True)
+        lo = as_finite_float(tolerance_low, "tolerance_low", allow_inf=True)
+        hi = as_finite_float(tolerance_high, "tolerance_high", allow_inf=True)
         if not (lo < hi) or (math.isinf(lo) and math.isinf(hi)):
             raise ValueError("Require tolerance_low < tolerance_high with at least one finite bound.")
-        u_r, k_ref = _as_float(u_ref, "u_ref"), _as_float(ref_coverage_factor, "ref_coverage_factor")
-        if u_r < 0.0 or k_ref <= 0.0:
-            raise ValueError("Require u_ref >= 0 and ref_coverage_factor > 0.")
-        m_tur = _as_float(min_tur, "min_tur") if min_tur is not None else None
+        u_r = as_finite_float(u_ref, "u_ref", non_negative=True)
+        k_ref = as_finite_float(ref_coverage_factor, "ref_coverage_factor")
+        if k_ref <= 0.0:
+            raise ValueError("Require ref_coverage_factor > 0.")
+        m_tur = as_finite_float(min_tur, "min_tur") if min_tur is not None else None
         if m_tur is not None and m_tur <= 0.0:
             raise ValueError("min_tur must be strictly positive when provided.")
+        w_g = as_finite_float(w_guard, "w_guard", non_negative=True)
         self.tolerance_low, self.tolerance_high = lo, hi
         self.u_ref, self.propagate_u_ref = u_r, bool(propagate_u_ref)
-        self.ref_coverage_factor, self.min_tur = k_ref, m_tur
+        self.ref_coverage_factor, self.min_tur, self.w_guard = k_ref, m_tur, w_g
 
     def decide(self, lower: float, upper: float, *, u_ai: float | None = None) -> GuardDecision:
         """Classify [lower, upper] against [tolerance_low, tolerance_high]."""
-        lo, hi = _as_float(lower, "lower", allow_inf=True), _as_float(upper, "upper", allow_inf=True)
+        lo = as_finite_float(lower, "lower", allow_inf=True)
+        hi = as_finite_float(upper, "upper", allow_inf=True)
         if lo > hi:
             raise ValueError(f"lower ({lo}) must not exceed upper ({hi}).")
-        u_ai_val = _as_float(u_ai, "u_ai") if u_ai is not None else None
-        if u_ai_val is not None and u_ai_val < 0.0:
-            raise ValueError("u_ai must be non-negative.")
+        u_ai_val = as_finite_float(u_ai, "u_ai", non_negative=True) if u_ai is not None else None
         if self.propagate_u_ref and self.u_ref > 0.0 and math.isfinite(lo) and math.isfinite(hi):
-            mid, w_tot = 0.5 * (lo + hi), math.hypot(0.5 * (hi - lo), self.ref_coverage_factor * self.u_ref)
+            mid = 0.5 * (lo + hi)
+            w_tot = math.hypot(0.5 * (hi - lo), self.ref_coverage_factor * self.u_ref)
             lo, hi = mid - w_tot, mid + w_tot
         if self.u_ref == 0.0:
             tur = math.inf
@@ -113,25 +258,102 @@ class GuardBandDeferral:
             raise ValueError("u_ai is required when min_tur is set and u_ref > 0.")
         else:
             tur = math.nan
-        s_lo, s_hi = bool(lo < self.tolerance_low <= hi), bool(lo <= self.tolerance_high < hi)
+        s_lo = bool(lo < self.tolerance_low <= hi)
+        s_hi = bool(lo <= self.tolerance_high < hi)
         decision: Literal["accept", "reject", "defer"] = (
-            "accept" if lo >= self.tolerance_low and hi <= self.tolerance_high
+            "accept"
+            if lo >= self.tolerance_low + self.w_guard and hi <= self.tolerance_high - self.w_guard
             else ("reject" if hi < self.tolerance_low or lo > self.tolerance_high else "defer")
         )
         if self.min_tur is not None and tur < self.min_tur:
             decision = "defer"
         return GuardDecision(decision, lo, hi, u_ai_val, self.u_ref, tur, s_lo, s_hi)
 
-    def decide_from_samples(self, ensemble_preds: ArrayLike, q_cal: float, *, mean_pred: float | None = None) -> GuardDecision:
+    def decide_batch(
+        self,
+        lowers: ArrayLike,
+        uppers: ArrayLike,
+        *,
+        u_ai: ArrayLike | float | None = None,
+    ) -> dict[str, NDArray[Any]]:
+        """Vectorized JCGM 101/106 evaluation over 1D lower/upper interval arrays."""
+        reject_guarded(lowers, uppers, u_ai, context="GuardBandDeferral.decide_batch")
+        lo_arr = np.asarray(lowers, dtype=np.float64)
+        hi_arr = np.asarray(uppers, dtype=np.float64)
+        if lo_arr.ndim != 1 or hi_arr.ndim != 1 or lo_arr.size != hi_arr.size:
+            raise ValueError("lowers and uppers must be 1D arrays of equal length.")
+        if np.any(np.isnan(lo_arr)) or np.any(np.isnan(hi_arr)):
+            raise ValueError("lowers and uppers cannot contain NaN.")
+        if np.any(lo_arr > hi_arr):
+            raise ValueError("Each lower bound must not exceed its corresponding upper bound.")
+
+        n = lo_arr.size
+        u_ai_arr: NDArray[np.float64] | None
+        if u_ai is None:
+            if self.u_ref > 0.0 and self.min_tur is not None:
+                raise ValueError("u_ai is required when min_tur is set and u_ref > 0.")
+            u_ai_arr = None
+        elif np.ndim(u_ai) == 0:
+            u_scalar = as_finite_float(u_ai, "u_ai", non_negative=True)
+            u_ai_arr = np.full(n, u_scalar, dtype=np.float64)
+        else:
+            u_ai_arr = as_finite_1d(u_ai, "u_ai", allow_empty=(n == 0), non_negative=True)
+            if u_ai_arr.size != n:
+                raise ValueError(f"u_ai length ({u_ai_arr.size}) must match lowers length ({n}).")
+
+        lo_out = lo_arr.copy()
+        hi_out = hi_arr.copy()
+        if self.propagate_u_ref and self.u_ref > 0.0 and n > 0:
+            fin = np.isfinite(lo_out) & np.isfinite(hi_out)
+            if np.any(fin):
+                mid = 0.5 * (lo_out[fin] + hi_out[fin])
+                w_tot = np.hypot(0.5 * (hi_out[fin] - lo_out[fin]), self.ref_coverage_factor * self.u_ref)
+                lo_out[fin] = mid - w_tot
+                hi_out[fin] = mid + w_tot
+
+        if self.u_ref == 0.0:
+            tur_out = np.full(n, math.inf, dtype=np.float64)
+        elif u_ai_arr is not None:
+            tur_out = u_ai_arr / self.u_ref
+        else:
+            tur_out = np.full(n, math.nan, dtype=np.float64)
+
+        s_lo = (lo_out < self.tolerance_low) & (self.tolerance_low <= hi_out)
+        s_hi = (lo_out <= self.tolerance_high) & (self.tolerance_high < hi_out)
+
+        if n == 0:
+            decisions = np.empty(0, dtype="<U6")
+        else:
+            accept_mask = (lo_out >= self.tolerance_low + self.w_guard) & (
+                hi_out <= self.tolerance_high - self.w_guard
+            )
+            reject_mask = (hi_out < self.tolerance_low) | (lo_out > self.tolerance_high)
+            decisions = np.where(accept_mask, "accept", np.where(reject_mask, "reject", "defer"))
+            if self.min_tur is not None:
+                decisions = np.where(tur_out < self.min_tur, "defer", decisions)
+
+        return {
+            "decisions": decisions,
+            "lower": lo_out,
+            "upper": hi_out,
+            "tur": tur_out,
+            "straddles_low": s_lo,
+            "straddles_high": s_hi,
+        }
+
+    def decide_from_samples(
+        self,
+        ensemble_preds: ArrayLike,
+        q_cal: float,
+        *,
+        mean_pred: float | None = None,
+    ) -> GuardDecision:
         """Build conformal interval from ensemble sample std (ddof=1, no 1/sqrt(T)) and decide."""
-        reject_guarded(ensemble_preds, q_cal, mean_pred, context="decide_from_samples")
-        preds = np.asarray(ensemble_preds, dtype=np.float64)
-        if preds.ndim != 1 or preds.size < 2 or not np.all(np.isfinite(preds)):
+        preds = as_finite_1d(ensemble_preds, "ensemble_preds")
+        if preds.size < 2:
             raise ValueError("ensemble_preds must be a finite 1D array with at least 2 samples.")
-        q_f = _as_float(q_cal, "q_cal", allow_inf=True)
-        if q_f < 0.0:
-            raise ValueError("q_cal must be non-negative.")
-        mid = float(np.mean(preds)) if mean_pred is None else _as_float(mean_pred, "mean_pred")
+        q_f = as_finite_float(q_cal, "q_cal", allow_inf=True, non_negative=True)
+        mid = float(np.mean(preds)) if mean_pred is None else as_finite_float(mean_pred, "mean_pred")
         u_ai = float(np.std(preds, ddof=1))
         lo, hi = (-math.inf, math.inf) if math.isinf(q_f) else (mid - q_f * u_ai, mid + q_f * u_ai)
         return self.decide(lo, hi, u_ai=u_ai)
@@ -160,17 +382,19 @@ class ConformalCascadeGate:
     """Three-tier closed-loop router combining shift detection and JCGM 106 deferral."""
 
     def __init__(
-        self, cusum: BettingCUSUM | None = None, guard_band: GuardBandDeferral | None = None, *,
-        confirm_windows: int = 1, tau_oos: float | None = None, allow_backup: bool = True,
+        self,
+        cusum: BettingCUSUM | None = None,
+        guard_band: GuardBandDeferral | None = None,
+        *,
+        confirm_windows: int = 1,
+        tau_oos: float | None = None,
+        allow_backup: bool = True,
     ) -> None:
         reject_guarded(cusum, guard_band, confirm_windows, tau_oos, allow_backup, context="ConformalCascadeGate")
-        if isinstance(confirm_windows, bool) or not isinstance(confirm_windows, (int, np.integer)) or int(confirm_windows) < 1:
-            raise ValueError("confirm_windows must be an integer >= 1.")
-        tau_val = _as_float(tau_oos, "tau_oos") if tau_oos is not None else None
-        if tau_val is not None and tau_val < 0.0:
-            raise ValueError("tau_oos must be non-negative.")
+        c_win = as_non_bool_int(confirm_windows, "confirm_windows", minimum=1)
+        tau_val = as_finite_float(tau_oos, "tau_oos", non_negative=True) if tau_oos is not None else None
         self.cusum, self.guard_band = cusum, guard_band
-        self.confirm_windows, self.tau_oos, self.allow_backup = int(confirm_windows), tau_val, bool(allow_backup)
+        self.confirm_windows, self.tau_oos, self.allow_backup = c_win, tau_val, bool(allow_backup)
         self.violation_streak = 0
 
     def reset(self) -> None:
@@ -180,25 +404,40 @@ class ConformalCascadeGate:
             self.cusum.reset()
 
     def route(
-        self, *, p_value: float | None = None, residual: float | None = None, threshold: float | None = None,
-        interval: tuple[float, float] | None = None, backup_uncertainty: float | None = None, u_ai: float | None = None,
+        self,
+        *,
+        p_value: float | None = None,
+        residual: float | None = None,
+        threshold: float | None = None,
+        interval: tuple[float, float] | None = None,
+        backup_uncertainty: float | None = None,
+        u_ai: float | None = None,
     ) -> CascadeDecision:
         """Route one step through fast, backup, or slow/human-reference tiers."""
-        reject_guarded(p_value, residual, threshold, interval, backup_uncertainty, u_ai, context="ConformalCascadeGate.route")
+        reject_guarded(
+            p_value,
+            residual,
+            threshold,
+            interval,
+            backup_uncertainty,
+            u_ai,
+            context="ConformalCascadeGate.route",
+        )
         if (residual is None) != (threshold is None):
             raise ValueError("residual and threshold must be supplied together.")
         if p_value is None and residual is None and interval is None:
             raise ValueError("At least one of p_value, (residual, threshold), or interval must be provided.")
         p_val = validate_probability(p_value, "p_value", open_low=False, open_high=False) if p_value is not None else None
         if residual is not None and threshold is not None:
-            res_f, thr_f = _as_float(residual, "residual"), _as_float(threshold, "threshold")
-            if res_f < 0.0 or thr_f < 0.0:
-                raise ValueError("residual and threshold must be non-negative.")
+            res_f = as_finite_float(residual, "residual", non_negative=True)
+            thr_f = as_finite_float(threshold, "threshold", non_negative=True)
             self.violation_streak = self.violation_streak + 1 if res_f > thr_f else 0
         streak_alarm = self.violation_streak >= self.confirm_windows
-        b_unc = _as_float(backup_uncertainty, "backup_uncertainty") if backup_uncertainty is not None else None
-        if b_unc is not None and b_unc < 0.0:
-            raise ValueError("backup_uncertainty must be non-negative.")
+        b_unc = (
+            as_finite_float(backup_uncertainty, "backup_uncertainty", non_negative=True)
+            if backup_uncertainty is not None
+            else None
+        )
         if self.cusum is not None and p_val is not None:
             self.cusum.update(p_val)
         cusum_wealth = self.cusum.wealth if self.cusum is not None else 1.0
@@ -218,8 +457,19 @@ class ConformalCascadeGate:
                 return CascadeDecision("slow", "shift_alarm_backup_oos", cusum_wealth, cusum_alarm, guard_decision, tur)
             reason = "cusum_alarm" if cusum_alarm else "residual_streak_alarm"
             return CascadeDecision("backup", reason, cusum_wealth, cusum_alarm, guard_decision, tur)
-        reason = "guard_band_accept" if guard_decision == "accept" else ("guard_band_reject" if guard_decision == "reject" else "nominal")
+        reason = (
+            "guard_band_accept"
+            if guard_decision == "accept"
+            else ("guard_band_reject" if guard_decision == "reject" else "nominal")
+        )
         return CascadeDecision("fast", reason, cusum_wealth, cusum_alarm, guard_decision, tur)
 
 
-__all__ = ["BettingCUSUM", "CascadeDecision", "ConformalCascadeGate", "GuardBandDeferral", "GuardDecision"]
+__all__ = [
+    "BettingCUSUM",
+    "CascadeDecision",
+    "ConformalCascadeGate",
+    "GuardBandDeferral",
+    "GuardDecision",
+    "welch_satterthwaite_df",
+]

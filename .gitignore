@@ -1,5 +1,7 @@
-# Local private development plans and scratch notes
+# Local private development plans, manuscript drafts, and standalone examples
 development/
+paper/
+examples/
 
 # Python bytecode and caches
 __pycache__/

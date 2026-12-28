@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
+
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from confloop import BatchConformalSelector, bh_select, uniform_thin
+from confloop.contracts import GuardedLabels, LeakageError
 from confloop.metrics import fdp_fcr
-from confloop.selection import lexicographic_pvalues
+from confloop.selection import (
+    bh_fcr_intervals,
+    lexicographic_pvalues,
+    weighted_lexicographic_pvalues,
+)
 
 
 def test_lexicographic_pvalues_exact_and_tie_broken() -> None:
@@ -276,3 +283,205 @@ def test_c_rank_violates_fdr_while_c_thin_controls_fdr() -> None:
 
     assert float(np.mean(thin_fdps)) <= q_t
     assert float(np.mean(rank_fdps)) > 2.0 * q_t
+
+
+def _reference_lexicographic_pvalues(
+    cal: np.ndarray,
+    test: np.ndarray,
+    eta_cal: np.ndarray,
+    eta_test: np.ndarray,
+) -> np.ndarray:
+    sorted_cal = sorted(zip(cal.tolist(), eta_cal.tolist(), strict=True))
+    counts = [1 + bisect_left(sorted_cal, (s, k)) for s, k in zip(test.tolist(), eta_test.tolist(), strict=True)]
+    return np.asarray(counts, dtype=np.float64) / float(cal.size + 1)
+
+
+@given(
+    seed=st.integers(min_value=0, max_value=10_000_000),
+    m=st.integers(min_value=1, max_value=64),
+    n=st.integers(min_value=0, max_value=64),
+    theta=st.sampled_from([0.0, 0.5, 1.0]),
+)
+@settings(max_examples=200, deadline=None)
+def test_lexicographic_pvalues_bit_parity_with_reference(
+    seed: int,
+    m: int,
+    n: int,
+    theta: float,
+) -> None:
+    rng = np.random.default_rng(seed)
+    cal = rng.normal(size=m)
+    test = rng.normal(size=n)
+    if theta == 1.0:
+        cal.fill(0.0)
+        test.fill(0.0)
+    elif theta == 0.5:
+        cal[rng.random(m) < 0.5] = 0.0
+        if n > 0:
+            test[rng.random(n) < 0.5] = 0.0
+
+    eta = rng.random(m + n)
+    while np.unique(eta).size != m + n:
+        eta = rng.random(m + n)
+    eta_cal, eta_test = eta[:m], eta[m:]
+
+    cal.setflags(write=False)
+    test.setflags(write=False)
+    eta_cal.setflags(write=False)
+    eta_test.setflags(write=False)
+
+    actual = lexicographic_pvalues(cal, test, tie_keys_cal=eta_cal, tie_keys_test=eta_test)
+    expected = _reference_lexicographic_pvalues(cal, test, eta_cal, eta_test)
+    assert np.array_equal(actual, expected)
+
+
+def test_batch_selector_seen_units_and_reset() -> None:
+    sel = BatchConformalSelector(q=0.2, cal_fraction=0.5, rng=12)
+    assert sel.seen_units == frozenset()
+
+    sel.split_batch(4, unit_ids=["u0", "u1", "u2", "u3"])
+    assert sel.seen_units == frozenset({"u0", "u1", "u2", "u3"})
+    assert isinstance(sel.seen_units, frozenset)
+
+    with pytest.raises(ValueError, match="Overlapping unit IDs"):
+        sel.split_batch(4, unit_ids=["u3", "u4", "u5", "u6"])
+
+    sel.reset_seen_units()
+    assert sel.seen_units == frozenset()
+    sp = sel.split_batch(4, unit_ids=["u3", "u4", "u5", "u6"])
+    assert sp.unit_ids == ("u3", "u4", "u5", "u6")
+
+
+def test_weighted_lexicographic_pvalues_exact_edges_and_superuniformity() -> None:
+    cal = np.array([1.0, 2.0, 2.0, 4.0])
+    test = np.array([0.5, 2.0, 5.0])
+    w_cal = np.array([1.0, 2.0, 3.0, 4.0])
+    w_test = np.array([2.0, 1.0, 0.5])
+    tie_cal = np.array([0.1, 0.2, 0.8, 0.3])
+    tie_test = np.array([0.5, 0.55, 0.4])
+
+    pvals = weighted_lexicographic_pvalues(
+        cal, test, w_cal, w_test, tie_keys_cal=tie_cal, tie_keys_test=tie_test
+    )
+    # total w_cal = 10.0
+    # test 0 (0.5, 0.5): 0 preceding -> (2 + 0) / (2 + 10) = 2/12
+    # test 1 (2.0, 0.55): cal[0], cal[1] precede -> (1 + 1 + 2) / (1 + 10) = 4/11
+    # test 2 (5.0, 0.4): all 4 precede -> (0.5 + 10) / (0.5 + 10) = 1.0
+    np.testing.assert_allclose(pvals, np.array([2.0 / 12.0, 4.0 / 11.0, 1.0]))
+
+    # Unit weights match unweighted lexicographic_pvalues
+    np.testing.assert_allclose(
+        weighted_lexicographic_pvalues(
+            cal, test, np.ones_like(cal), np.ones_like(test), tie_keys_cal=tie_cal, tie_keys_test=tie_test
+        ),
+        lexicographic_pvalues(cal, test, tie_keys_cal=tie_cal, tie_keys_test=tie_test),
+    )
+
+    empty = weighted_lexicographic_pvalues(cal, np.empty(0), w_cal, np.empty(0), rng=0)
+    assert empty.shape == (0,)
+
+    # Validation checks
+    with pytest.raises(ValueError, match="strictly positive sum"):
+        weighted_lexicographic_pvalues(cal, test, np.zeros_like(cal), w_test, rng=0)
+    with pytest.raises(ValueError, match="non-negative"):
+        weighted_lexicographic_pvalues(cal, test, np.array([1.0, -0.1, 1.0, 1.0]), w_test, rng=0)
+    with pytest.raises(ValueError, match="weights_test"):
+        weighted_lexicographic_pvalues(cal, test, w_cal, np.array([1.0]), rng=0)
+    with pytest.raises(LeakageError):
+        weighted_lexicographic_pvalues(cal, test, GuardedLabels(w_cal), w_test, rng=0)
+
+    # Super-uniformity under covariate shift with exact likelihood-ratio weights dQ/dP
+    rng = np.random.default_rng(31415)
+    m_cal = 200
+    n_trials = 600
+    u_grid = np.array([0.05, 0.10, 0.20, 0.50])
+    collected: list[float] = []
+    for _ in range(n_trials):
+        x_cal = rng.normal(0.0, 1.0, size=m_cal)
+        x_test = rng.normal(0.8, 1.0, size=1)
+        # Likelihood ratio w(x) = exp(0.8 * x - 0.32) for N(0.8, 1) / N(0, 1)
+        wc = np.exp(0.8 * x_cal - 0.32)
+        wt = np.exp(0.8 * x_test - 0.32)
+        # Null scores share conditional distribution V | X ~ N(X, 1)
+        v_cal = x_cal + rng.normal(size=m_cal)
+        v_test = x_test + rng.normal(size=1)
+        pv = weighted_lexicographic_pvalues(v_cal, v_test, wc, wt, rng=rng)
+        collected.append(float(pv[0]))
+    pv_arr = np.asarray(collected)
+    for u in u_grid:
+        assert float(np.mean(pv_arr <= u)) <= u + 0.04
+
+
+def test_bh_fcr_intervals_fcr_control_and_validation() -> None:
+    cal_res = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
+    means = np.array([1.0, 2.0, 3.0, 4.0])
+    scales = np.array([1.0, 2.0, 0.5, 1.5])
+
+    lo_empty, hi_empty = bh_fcr_intervals(cal_res, means, scales, np.empty(0, dtype=np.intp), n_test=4, q=0.2)
+    assert lo_empty.shape == (0,)
+    assert hi_empty.shape == (0,)
+
+    # Inf quantile when m is too small for adjusted level
+    lo_inf, hi_inf = bh_fcr_intervals(np.array([0.5, 1.0]), means, scales, np.array([1]), n_test=10, q=0.2)
+    assert np.all(lo_inf == -np.inf)
+    assert np.all(hi_inf == np.inf)
+
+    # Exact finite quantile check: sel=2, n_test=4, q=0.2 -> alpha_fcr=0.1, m=10 -> ceil(11*0.9)=10 -> q=1.0
+    lo_fin, hi_fin = bh_fcr_intervals(cal_res, means, scales, np.array([1, 2]), n_test=4, q=0.2)
+    np.testing.assert_allclose(lo_fin, np.array([2.0 - 2.0, 3.0 - 0.5]))
+    np.testing.assert_allclose(hi_fin, np.array([2.0 + 2.0, 3.0 + 0.5]))
+
+    # Edge: alpha_fcr == 1.0 -> k == 0 -> zero width
+    lo_zero, hi_zero = bh_fcr_intervals(cal_res, means, scales, np.array([0, 1]), n_test=2, q=1.0)
+    np.testing.assert_allclose(lo_zero, means[[0, 1]])
+    np.testing.assert_allclose(hi_zero, means[[0, 1]])
+
+    # Validation checks
+    with pytest.raises(ValueError, match="unique"):
+        bh_fcr_intervals(cal_res, means, scales, np.array([1, 1]), n_test=4, q=0.2)
+    with pytest.raises(ValueError, match="non-bool"):
+        bh_fcr_intervals(cal_res, means, scales, np.array([True, False]), n_test=4, q=0.2)
+    with pytest.raises(ValueError, match="n_test"):
+        bh_fcr_intervals(cal_res, means, scales, np.array([0, 1]), n_test=1, q=0.2)
+    with pytest.raises(ValueError, match="strictly positive"):
+        bh_fcr_intervals(cal_res, means, np.array([1.0, 0.0, 1.0, 1.0]), np.array([0]), n_test=4, q=0.2)
+    with pytest.raises(LeakageError):
+        bh_fcr_intervals(GuardedLabels(cal_res), means, scales, np.array([0]), n_test=4, q=0.2)
+
+    # Empirical FCR <= q simulation using an independent residual calibration split
+    rng = np.random.default_rng(9876)
+    q = 0.20
+    fcrs: list[float] = []
+    for _ in range(300):
+        n_pool = 40
+        is_good = rng.random(n_pool) < 0.5
+        y = np.where(is_good, -1.2 + 0.4 * rng.normal(size=n_pool), 0.6 + 0.4 * rng.normal(size=n_pool))
+        mu = y + 0.3 * rng.normal(size=n_pool)
+        sc = np.full(n_pool, 0.3)
+
+        sel_tool = BatchConformalSelector(q=q, cal_fraction=0.5, rng=rng)
+        sp = sel_tool.split_batch(n_pool)
+        res = sel_tool.select_after_cal(
+            sp,
+            cal_labels=y[sp.cal_index],
+            pred_means=mu,
+            pred_scales=sc,
+            threshold=0.0,
+            strategy="full",
+            minimize=True,
+        )
+        # Independent fresh calibration residuals for FCR interval construction
+        y_fresh = rng.normal(size=60)
+        mu_fresh = y_fresh + 0.3 * rng.normal(size=60)
+        fresh_res = np.abs(y_fresh - mu_fresh) / 0.3
+        lo_s, hi_s = bh_fcr_intervals(
+            fresh_res, mu, sc, res.selected_index, n_test=int(sp.test_index.size), q=q
+        )
+        if res.selected_index.size == 0:
+            fcrs.append(0.0)
+        else:
+            y_sel = y[res.selected_index]
+            fcrs.append(float(np.mean((y_sel < lo_s) | (y_sel > hi_s))))
+
+    assert float(np.mean(fcrs)) <= q
+

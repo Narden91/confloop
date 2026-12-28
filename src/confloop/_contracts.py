@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Hashable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -71,6 +72,7 @@ class GuardedLabels:
 def reject_guarded(*values: Any, context: str = "") -> None:
     """Raise LeakageError if any argument (or nested container) holds GuardedLabels."""
     stack: list[Any] = list(values)
+    seen_ids: set[int] = set()
     while stack:
         item = stack.pop()
         if isinstance(item, GuardedLabels):
@@ -79,9 +81,36 @@ def reject_guarded(*values: Any, context: str = "") -> None:
                 f"Guarded '{item.tag}' labels cannot enter calibrator, selector, or optimizer state{where}."
             )
         if isinstance(item, Mapping):
+            obj_id = id(item)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
             stack.extend(item.keys())
             stack.extend(item.values())
         elif isinstance(item, (tuple, list, set, frozenset)):
+            obj_id = id(item)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
+            stack.extend(item)
+        elif dataclasses.is_dataclass(item) and not isinstance(item, type):
+            obj_id = id(item)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
+            for field in dataclasses.fields(item):
+                stack.append(getattr(item, field.name))
+        elif isinstance(item, np.ndarray) and item.dtype == object:
+            obj_id = id(item)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
+            stack.extend(item.flat)
+        elif isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray, range, memoryview)):
+            obj_id = id(item)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
             stack.extend(item)
 
 
@@ -137,6 +166,62 @@ def check_disjoint_units(
     return ids, unique_ids
 
 
+def as_finite_1d(
+    values: ArrayLike,
+    name: str,
+    *,
+    allow_empty: bool = False,
+    non_negative: bool = False,
+) -> NDArray[np.float64]:
+    """Validate a finite 1D float64 array (preserving read-only flags) and reject GuardedLabels."""
+    reject_guarded(values, context=name)
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.ndim != 1 or (not allow_empty and arr.size == 0) or (arr.size > 0 and not np.all(np.isfinite(arr))):
+        kind = "1D" if allow_empty else "non-empty 1D"
+        raise ValueError(f"{name} must be a {kind} finite array.")
+    if non_negative and arr.size > 0 and np.any(arr < 0.0):
+        raise ValueError(f"{name} must be non-negative.")
+    return arr
+
+
+def as_non_bool_int(value: int | np.integer[Any], name: str, *, minimum: int = 0) -> int:
+    """Validate a non-boolean integer >= minimum and reject GuardedLabels."""
+    reject_guarded(value, context=name)
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}; got {value!r}.")
+    return int(value)
+
+
+def as_finite_float(
+    value: Any,
+    name: str,
+    *,
+    allow_inf: bool = False,
+    non_negative: bool = False,
+) -> float:
+    """Validate a non-boolean real scalar float and reject GuardedLabels."""
+    reject_guarded(value, context=name)
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a real number, not bool.")
+    val = float(value)
+    if math.isnan(val) or (not allow_inf and math.isinf(val)):
+        raise ValueError(f"{name} must be finite; got {value!r}." if not allow_inf else f"{name} cannot be NaN.")
+    if non_negative and val < 0.0:
+        raise ValueError(f"{name} must be non-negative; got {value!r}.")
+    return val
+
+
+def extract_datetime_ns(timestamps: ArrayLike, *, name: str = "timestamps") -> NDArray[np.int64] | None:
+    """Return exact int64 nanosecond array for datetime64 inputs (rejecting NaT), or None if numeric."""
+    reject_guarded(timestamps, context=name)
+    raw = np.asarray(timestamps)
+    if np.issubdtype(raw.dtype, np.datetime64):
+        if np.any(np.isnat(raw)):
+            raise ValueError(f"{name} contains NaT entries.")
+        return np.asarray(raw.astype("datetime64[ns]").view(np.int64), dtype=np.int64)
+    return None
+
+
 def check_chronological_timestamps(
     timestamps: ArrayLike,
     *,
@@ -148,12 +233,16 @@ def check_chronological_timestamps(
     raw = np.asarray(timestamps)
     if raw.ndim != 1 or raw.size == 0:
         raise ValueError(f"{name} must be a non-empty 1D array.")
-    if np.issubdtype(raw.dtype, np.datetime64):
-        if np.any(np.isnat(raw)):
-            raise ValueError(f"{name} contains NaT entries.")
-        arr = raw.astype("datetime64[ns]").astype(np.float64)
-    else:
-        arr = np.asarray(raw, dtype=np.float64)
+    ns_int = extract_datetime_ns(raw, name=name)
+    if ns_int is not None:
+        if ns_int.size > 1:
+            diffs_ns = np.diff(ns_int)
+            ok = bool(np.all(diffs_ns > 0)) if strictly_increasing else bool(np.all(diffs_ns >= 0))
+            if not ok:
+                order_desc = "strictly increasing" if strictly_increasing else "non-decreasing"
+                raise ValueError(f"{name} must be {order_desc} to prevent lookahead leakage.")
+        return np.asarray((ns_int - ns_int[0]).astype(np.float64), dtype=np.float64)
+    arr = np.asarray(raw, dtype=np.float64)
     if not np.all(np.isfinite(arr)):
         raise ValueError(f"{name} must contain only finite values.")
     if arr.size > 1:
@@ -200,8 +289,12 @@ __all__ = [
     "GuardedLabels",
     "IsolatedRNGStreams",
     "LeakageError",
+    "as_finite_1d",
+    "as_finite_float",
+    "as_non_bool_int",
     "check_chronological_timestamps",
     "check_disjoint_units",
+    "extract_datetime_ns",
     "make_rng",
     "reject_guarded",
     "unwrap_diagnostic_array",

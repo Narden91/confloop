@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import pytest
 
@@ -17,8 +19,8 @@ from confloop import (
     uniform_thin,
     weighted_conformal_quantile,
 )
-from confloop._contracts import GuardedLabels, IsolatedRNGStreams, LeakageError
 from confloop.cascade import BettingCUSUM
+from confloop.contracts import GuardedLabels, IsolatedRNGStreams, LeakageError
 from confloop.metrics import (
     aurc,
     beta_binomial_coverage_check,
@@ -156,3 +158,27 @@ def test_metrics_evaluate_guarded_labels_cleanly() -> None:
         y_raw, block_len=5, n_boot=100, rng=7
     )
     np.testing.assert_allclose(holm_bonferroni(pvals_g), holm_bonferroni(pvals_raw))
+
+
+@dataclass(frozen=True, slots=True)
+class _PayloadHolder:
+    items: object
+
+
+def test_guarded_labels_blocked_inside_nested_structures() -> None:
+    guarded = GuardedLabels(np.array([0.1, 0.2, 0.3]), tag="nested_oracle")
+    obj_arr = np.empty(2, dtype=object)
+    obj_arr[0] = 1.0
+    obj_arr[1] = guarded
+    cyclic_box: list[object] = [_PayloadHolder(items=guarded)]
+    cyclic_box.append(cyclic_box)
+
+    with pytest.raises(LeakageError):
+        lexicographic_pvalues(obj_arr, np.array([0.1]))  # type: ignore[arg-type]
+    with pytest.raises(LeakageError):
+        MondrianHorizonCalibrator(min_stratum_size=2).fit_horizon(1, np.zeros(2), obj_arr, np.ones(2))  # type: ignore[arg-type]
+    with pytest.raises(LeakageError):
+        DelayBlockTracker().fit_scale(cyclic_box, np.arange(2))  # type: ignore[arg-type]
+    with pytest.raises(LeakageError):
+        BettingCUSUM().update(_PayloadHolder(items=guarded))  # type: ignore[arg-type]
+

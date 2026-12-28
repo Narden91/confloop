@@ -36,3 +36,90 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+
+  build-and-smoke:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*
+
+      - name: Verify sdist exclusions and wheel contents
+        run: |
+          python - <<'PY'
+          import tarfile, zipfile, glob
+
+          sdists = glob.glob("dist/*.tar.gz")
+          wheels = glob.glob("dist/*.whl")
+          assert len(sdists) == 1 and len(wheels) == 1, (sdists, wheels)
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+          for bad in ("/paper/", "/dist/", "/development/", "/.agents/"):
+              assert not any(bad in n for n in names), f"Unexpected {bad} in sdist"
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              wnames = zf.namelist()
+          assert "confloop/py.typed" in wnames, "Missing confloop/py.typed in wheel"
+          PY
+
+      - name: Install wheel into clean venv and run smoke + docs checks
+        run: |
+          python -m venv /tmp/confloop_smoke_venv
+          /tmp/confloop_smoke_venv/bin/python -m pip install --upgrade pip
+          /tmp/confloop_smoke_venv/bin/pip install dist/*.whl
+
+          /tmp/confloop_smoke_venv/bin/python - <<'PY'
+          import importlib.metadata
+          import pathlib
+          import confloop
+
+          pkgs = {d.metadata["Name"].lower() for d in importlib.metadata.distributions()}
+          assert pkgs - {"pip", "setuptools", "wheel"} == {"confloop", "numpy", "scipy"}, pkgs
+          assert (pathlib.Path(confloop.__file__).resolve().parent / "py.typed").is_file()
+          PY
+
+          /tmp/confloop_smoke_venv/bin/python - <<'PY'
+          import ast
+          import pathlib
+          import subprocess
+          import sys
+
+          tree = ast.parse(pathlib.Path("tests/test_isolation.py").read_text(encoding="utf-8"))
+          script = next(
+              ast.literal_eval(node.value)
+              for node in tree.body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == "_ISOLATION_SCRIPT" for t in node.targets)
+          )
+          proc = subprocess.run([sys.executable, "-c", script], cwd="/tmp", capture_output=True, text=True)
+          assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+          assert "ISOLATION_OK" in proc.stdout, proc.stdout
+          PY
+
+          /tmp/confloop_smoke_venv/bin/python - <<'PY'
+          import pathlib
+          import re
+
+          fence = "`" * 3
+          pat = re.compile(fence + r"python\r?\n(.*?)\r?\n" + fence, re.DOTALL)
+          docs = [pathlib.Path("README.md"), *sorted(pathlib.Path("docs").glob("*.md"))]
+          for doc in docs:
+              for idx, block in enumerate(pat.findall(doc.read_text(encoding="utf-8")), start=1):
+                  first = block.splitlines()[0].strip() if block.splitlines() else ""
+                  if not first.startswith(("import ", "from ")):
+                      continue
+                  ns = {}
+                  exec(compile(block, f"{doc}:{idx}", "exec"), ns, ns)
+                  print(f"Verified snippet {doc}:{idx}")
+          PY

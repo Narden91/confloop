@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "confloop"
-version = "0.1.0"
+version = "0.5.0"
 description = "Closed-loop conformal prediction operators for adaptive selection, episode-level calibration, delayed tracking, and metrological deferral."
 readme = "README.md"
 license = { text = "MIT" }
@@ -21,7 +21,7 @@ keywords = [
     "metrology",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -56,6 +56,9 @@ Issues = "https://github.com/Narden91/confloop/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/confloop"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["paper", "dist", "development", ".agents"]
 
 [tool.ruff]
 target-version = "py310"

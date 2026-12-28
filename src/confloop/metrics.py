@@ -3,21 +3,39 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.stats import betabinom
 
-from confloop._contracts import make_rng, unwrap_diagnostic_array, validate_probability
+from confloop._contracts import (
+    as_finite_1d,
+    as_non_bool_int,
+    make_rng,
+    reject_guarded,
+    unwrap_diagnostic_array,
+    validate_probability,
+)
 
 FloatArray = NDArray[np.float64]
 
 
-def _unwrap_finite_1d(values: ArrayLike, name: str) -> FloatArray:
-    arr = np.asarray(unwrap_diagnostic_array(values, dtype=np.float64))
-    if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)):
-        raise ValueError(f"{name} must be a non-empty finite 1D array.")
-    return arr
+def _unwrap_finite_1d(values: ArrayLike, name: str, *, allow_empty: bool = False) -> FloatArray:
+    return as_finite_1d(unwrap_diagnostic_array(values), name, allow_empty=allow_empty)
+
+
+def _as_binary_1d(values: ArrayLike, name: str) -> NDArray[np.int64]:
+    raw = unwrap_diagnostic_array(values)
+    reject_guarded(raw, context=name)
+    if raw.ndim != 1 or raw.size == 0:
+        raise ValueError(f"{name} must be a non-empty 1D array.")
+    if raw.dtype == np.bool_:
+        return raw.astype(np.int64)
+    arr_f = np.asarray(raw, dtype=np.float64)
+    if not np.all(np.isfinite(arr_f)) or not np.all(np.isin(arr_f, (0.0, 1.0))):
+        raise ValueError(f"{name} must contain only boolean or {{0, 1}} values.")
+    return arr_f.astype(np.int64)
 
 
 def beta_binomial_coverage_check(
@@ -28,26 +46,14 @@ def beta_binomial_coverage_check(
     delta: float = 0.05,
 ) -> dict[str, float | bool]:
     """Check empirical test coverage against the exact split-conformal Beta-Binomial law."""
-    if isinstance(n_cal, bool) or not isinstance(n_cal, (int, np.integer)) or n_cal < 1:
-        raise ValueError(f"n_cal must be an integer >= 1; got {n_cal!r}.")
+    n_cal_i = as_non_bool_int(n_cal, "n_cal", minimum=1)
     alpha_f = validate_probability(alpha, "alpha")
     delta_f = validate_probability(delta, "delta")
-
-    raw = unwrap_diagnostic_array(covered)
-    if raw.ndim != 1 or raw.size == 0:
-        raise ValueError("covered must be a non-empty 1D array.")
-    if raw.dtype == np.bool_:
-        ind = raw.astype(np.int64)
-    else:
-        arr_f = np.asarray(raw, dtype=np.float64)
-        if not np.all(np.isin(arr_f, (0.0, 1.0))):
-            raise ValueError("covered must contain only boolean or {0, 1} values.")
-        ind = arr_f.astype(np.int64)
+    ind = _as_binary_1d(covered, "covered")
 
     n_test = int(ind.size)
     hits = int(np.sum(ind))
     empirical = hits / n_test
-    n_cal_i = int(n_cal)
     k = math.ceil((n_cal_i + 1) * (1.0 - alpha_f))
 
     if k > n_cal_i:
@@ -93,6 +99,7 @@ def winkler_score(
     y = np.asarray(unwrap_diagnostic_array(y_true, dtype=np.float64))
     lo = np.asarray(unwrap_diagnostic_array(lower, dtype=np.float64))
     hi = np.asarray(unwrap_diagnostic_array(upper, dtype=np.float64))
+    reject_guarded(y, lo, hi, context="winkler_score")
     if y.size == 0 or y.shape != lo.shape or y.shape != hi.shape:
         raise ValueError("y_true, lower, and upper must be non-empty arrays with matching shapes.")
     if not np.all(np.isfinite(y)):
@@ -104,6 +111,25 @@ def winkler_score(
     return np.asarray((hi - lo) + (2.0 / alpha_f) * penalty, dtype=np.float64)
 
 
+def pinball_loss(
+    y_true: ArrayLike,
+    y_pred: ArrayLike,
+    tau: float,
+) -> FloatArray:
+    """Compute per-sample quantile pinball (check) loss at level ``tau`` in (0, 1)."""
+    tau_f = validate_probability(tau, "tau")
+    y = np.asarray(unwrap_diagnostic_array(y_true, dtype=np.float64))
+    yhat = np.asarray(unwrap_diagnostic_array(y_pred, dtype=np.float64))
+    reject_guarded(y, yhat, context="pinball_loss")
+    if y.size == 0 or y.shape != yhat.shape:
+        raise ValueError("y_true and y_pred must be non-empty arrays with matching shapes.")
+    if not np.all(np.isfinite(y)) or not np.all(np.isfinite(yhat)):
+        raise ValueError("y_true and y_pred must contain only finite values.")
+
+    diff = y - yhat
+    return np.asarray(np.maximum(tau_f * diff, (tau_f - 1.0) * diff), dtype=np.float64)
+
+
 def fdp_fcr(
     selected: ArrayLike,
     true_good: ArrayLike,
@@ -112,19 +138,10 @@ def fdp_fcr(
     y_true: ArrayLike | None = None,
 ) -> dict[str, float]:
     """Compute False Discovery Proportion (FDP) and optional False Coverage-statement Rate (FCR)."""
-    raw_good = unwrap_diagnostic_array(true_good)
-    if raw_good.ndim != 1 or raw_good.size == 0:
-        raise ValueError("true_good must be a non-empty 1D array.")
-    if raw_good.dtype == np.bool_:
-        good = raw_good
-    else:
-        good_f = np.asarray(raw_good, dtype=np.float64)
-        if not np.all(np.isin(good_f, (0.0, 1.0))):
-            raise ValueError("true_good must contain only boolean or {0, 1} values.")
-        good = good_f.astype(np.bool_)
-
+    good = _as_binary_1d(true_good, "true_good").astype(np.bool_)
     n_pool = good.size
     raw_sel = unwrap_diagnostic_array(selected)
+    reject_guarded(raw_sel, context="selected")
     if raw_sel.ndim != 1:
         raise ValueError("selected must be a 1D boolean mask or 1D index array.")
     if raw_sel.size == 0:
@@ -149,6 +166,7 @@ def fdp_fcr(
         lo = np.asarray(unwrap_diagnostic_array(lower, dtype=np.float64))
         hi = np.asarray(unwrap_diagnostic_array(upper, dtype=np.float64))
         y = np.asarray(unwrap_diagnostic_array(y_true, dtype=np.float64))
+        reject_guarded(lo, hi, y, context="fdp_fcr")
         if lo.shape != (n_pool,) or hi.shape != (n_pool,) or y.shape != (n_pool,):
             raise ValueError(f"lower, upper, and y_true must all have shape ({n_pool},).")
         if np.any(np.isnan(lo)) or np.any(np.isnan(hi)) or not np.all(lo <= hi):
@@ -158,6 +176,69 @@ def fdp_fcr(
         fcr = 0.0 if n_sel == 0 else float(np.mean((y[idx] < lo[idx]) | (y[idx] > hi[idx])))
 
     return {"fdp": fdp, "fcr": fcr, "n_selected": float(n_sel)}
+
+
+def worst_group_coverage(
+    covered: ArrayLike,
+    groups: ArrayLike,
+    *,
+    min_group_size: int = 1,
+) -> dict[str, Any]:
+    """Compute worst-group empirical coverage across subgroups with at least ``min_group_size`` items."""
+    min_size = as_non_bool_int(min_group_size, "min_group_size", minimum=1)
+    ind = _as_binary_1d(covered, "covered")
+    raw_grp = unwrap_diagnostic_array(groups)
+    reject_guarded(raw_grp, context="groups")
+    if raw_grp.ndim != 1 or raw_grp.size != ind.size:
+        raise ValueError(f"groups must be a 1D array of length {ind.size}; got shape {raw_grp.shape}.")
+    if np.issubdtype(raw_grp.dtype, np.floating) and not np.all(np.isfinite(raw_grp)):
+        raise ValueError("groups must contain only finite values.")
+
+    group_coverages: dict[Any, float] = {}
+    group_counts: dict[Any, int] = {}
+    n_dropped = 0
+
+    if raw_grp.dtype == object:
+        acc: dict[Any, list[int]] = {}
+        for g_val, c_val in zip(raw_grp.tolist(), ind.tolist(), strict=True):
+            entry = acc.get(g_val)
+            if entry is None:
+                acc[g_val] = [int(c_val), 1]
+            else:
+                entry[0] += int(c_val)
+                entry[1] += 1
+        for key, (hits, cnt) in acc.items():
+            if cnt >= min_size:
+                group_coverages[key] = hits / cnt
+                group_counts[key] = cnt
+            else:
+                n_dropped += 1
+    else:
+        uniq, inverse, counts = np.unique(raw_grp, return_inverse=True, return_counts=True)
+        hits_arr = np.bincount(inverse, weights=ind.astype(np.float64), minlength=uniq.size)
+        for idx_g, g_raw in enumerate(uniq):
+            cnt = int(counts[idx_g])
+            if cnt >= min_size:
+                key = g_raw.item() if isinstance(g_raw, np.generic) else g_raw
+                group_coverages[key] = float(hits_arr[idx_g] / cnt)
+                group_counts[key] = cnt
+            else:
+                n_dropped += 1
+
+    if not group_coverages:
+        raise ValueError(f"No group has at least min_group_size={min_size} samples.")
+
+    worst_grp = min(group_coverages, key=lambda g: group_coverages[g])
+    return {
+        "worst_coverage": float(group_coverages[worst_grp]),
+        "worst_group": worst_grp,
+        "worst_group_size": int(group_counts[worst_grp]),
+        "overall_coverage": float(np.mean(ind)),
+        "group_coverages": group_coverages,
+        "group_counts": group_counts,
+        "n_groups": len(group_coverages),
+        "n_dropped_groups": n_dropped,
+    }
 
 
 def aurc(
@@ -198,33 +279,40 @@ def moving_block_bootstrap_ci(
     rng: np.random.Generator | int | None = None,
     *,
     alpha: float = 0.05,
+    circular: bool = False,
 ) -> tuple[float, float, float]:
-    """Compute Kuensch moving-block bootstrap confidence interval (mean, lo, hi)."""
+    """Compute moving-block (or Politis-Romano circular) bootstrap confidence interval."""
     arr = _unwrap_finite_1d(x, "x")
     n = arr.size
-    if isinstance(block_len, bool) or not isinstance(block_len, (int, np.integer)) or not 1 <= block_len <= n:
+    b_len = as_non_bool_int(block_len, "block_len", minimum=1)
+    if b_len > n:
         raise ValueError(f"block_len must satisfy 1 <= block_len <= {n}; got {block_len!r}.")
-    if isinstance(n_boot, bool) or not isinstance(n_boot, (int, np.integer)) or n_boot < 1:
-        raise ValueError(f"n_boot must be >= 1; got {n_boot!r}.")
+    n_boot_i = as_non_bool_int(n_boot, "n_boot", minimum=1)
     alpha_f = validate_probability(alpha, "alpha")
+    reject_guarded(circular, context="circular")
+    if not isinstance(circular, (bool, np.bool_)):
+        raise ValueError(f"circular must be a boolean; got {circular!r}.")
+    is_circular = bool(circular)
 
     gen = make_rng(rng)
     mean = float(np.mean(arr))
     if n == 1:
         return mean, mean, mean
 
-    b_len = int(block_len)
-    n_starts = n - b_len + 1
+    n_starts = n if is_circular else n - b_len + 1
     n_blocks = math.ceil(n / b_len)
     offsets = np.arange(b_len, dtype=np.intp)
-    boot_means = np.empty(int(n_boot), dtype=np.float64)
+    boot_means = np.empty(n_boot_i, dtype=np.float64)
 
-    chunk = max(1, min(int(n_boot), 2_000_000 // (n_blocks * b_len)))
+    chunk = max(1, min(n_boot_i, 2_000_000 // (n_blocks * b_len)))
     done = 0
-    while done < n_boot:
-        take = min(chunk, int(n_boot) - done)
+    while done < n_boot_i:
+        take = min(chunk, n_boot_i - done)
         starts = gen.integers(0, n_starts, size=(take, n_blocks))
-        idx = (starts[..., None] + offsets).reshape(take, n_blocks * b_len)[:, :n]
+        raw_idx = starts[..., None] + offsets
+        if is_circular:
+            raw_idx = raw_idx % n
+        idx = raw_idx.reshape(take, n_blocks * b_len)[:, :n]
         boot_means[done : done + take] = arr[idx].mean(axis=1)
         done += take
 
@@ -235,12 +323,10 @@ def moving_block_bootstrap_ci(
 
 def holm_bonferroni(pvalues: ArrayLike) -> FloatArray:
     """Compute step-down Holm-Bonferroni adjusted p-values in original order."""
-    raw = np.asarray(unwrap_diagnostic_array(pvalues, dtype=np.float64))
-    if raw.ndim != 1:
-        raise ValueError("pvalues must be a 1D array.")
+    raw = _unwrap_finite_1d(pvalues, "pvalues", allow_empty=True)
     if raw.size == 0:
         return np.empty((0,), dtype=np.float64)
-    if not np.all(np.isfinite(raw)) or np.any((raw < 0.0) | (raw > 1.0)):
+    if np.any((raw < 0.0) | (raw > 1.0)):
         raise ValueError("pvalues must lie in [0, 1] and be finite.")
 
     m = raw.size
@@ -258,5 +344,7 @@ __all__ = [
     "fdp_fcr",
     "holm_bonferroni",
     "moving_block_bootstrap_ci",
+    "pinball_loss",
     "winkler_score",
+    "worst_group_coverage",
 ]

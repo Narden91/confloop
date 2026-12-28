@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Build distributions and validate metadata
+        run: |
+          uv build
+          uvx twine check dist/*
+
+      - name: Verify built wheel in isolated venv
+        run: |
+          uv venv /tmp/release_smoke_venv --python 3.12
+          uv pip install --python /tmp/release_smoke_venv/bin/python dist/*.whl
+          /tmp/release_smoke_venv/bin/python - <<'PY'
+          import importlib.metadata
+          import pathlib
+          import confloop
+
+          pkgs = {d.metadata["Name"].lower() for d in importlib.metadata.distributions()}
+          assert pkgs - {"pip", "setuptools", "wheel"} == {"confloop", "numpy", "scipy"}, pkgs
+          assert (pathlib.Path(confloop.__file__).resolve().parent / "py.typed").is_file()
+          print("Release smoke OK:", confloop.__version__)
+          PY
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/confloop
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1

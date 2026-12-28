@@ -6,9 +6,12 @@ import math
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from hypothesis.extra.numpy import arrays
 
 from confloop import CalSelectPlus, DelayBlockTracker, weighted_conformal_quantile
-from confloop._contracts import LeakageError
+from confloop._contracts import GuardedLabels, LeakageError
 from confloop.tracking import MatchedClockControls
 
 
@@ -68,6 +71,7 @@ def test_delay_block_tracker_zero_blowups_across_delays(horizon: int) -> None:
     # No blowup under heavy periodic variance shift: intervals stay bounded
     assert float(np.max(q_out)) < 60.0
     assert info["delay_count"] == horizon
+    assert info["dropped_pending_count"] == 0
     cov = float(np.mean(test_res <= q_out))
     assert 0.78 <= cov <= 0.98
 
@@ -151,6 +155,229 @@ def test_delay_block_tracker_future_timestamp_and_online_leakage() -> None:
         tracker.update(origin_timestamp=10.0, observed_score=float(res[240]), horizon=2, current_timestamp=12.0)
 
 
+def test_delay_block_tracker_datetime64_1ns_and_timedelta64_horizon() -> None:
+    n_fit, n_cal, n_test = 120, 80, 100
+    res, ph, wk, _ = _generate_periodic_shift_series(n_fit + n_cal + n_test, seed=31)
+    base_ns = np.datetime64("2026-12-28T09:00:00.000000000")
+    ts_1ns = base_ns + np.arange(n_fit + n_cal + n_test, dtype="timedelta64[ns]")
+
+    tracker = DelayBlockTracker(alpha=0.10, period=24, eta_blk=0.30, normalize_by_delay=True)
+    tracker.fit_scale(res[:n_fit], ph[:n_fit], fit_wkday_phases=wk[:n_fit], fit_timestamps=ts_1ns[:n_fit])
+
+    # 1-ns overlap between fit and cal raises LeakageError
+    with pytest.raises(LeakageError):
+        tracker.calibrate(
+            res[n_fit - 1 : n_fit + n_cal - 1],
+            ph[n_fit - 1 : n_fit + n_cal - 1],
+            cal_wkday_phases=wk[n_fit - 1 : n_fit + n_cal - 1],
+            cal_timestamps=ts_1ns[n_fit - 1 : n_fit + n_cal - 1],
+        )
+
+    tracker.calibrate(
+        res[n_fit : n_fit + n_cal],
+        ph[n_fit : n_fit + n_cal],
+        cal_wkday_phases=wk[n_fit : n_fit + n_cal],
+        cal_timestamps=ts_1ns[n_fit : n_fit + n_cal],
+    )
+
+    q_out, info = tracker.track(
+        res[n_fit + n_cal :],
+        ph[n_fit + n_cal :],
+        ts_1ns[n_fit + n_cal :],
+        horizon=np.timedelta64(5, "ns"),
+        test_wkday_phases=wk[n_fit + n_cal :],
+    )
+    assert q_out.shape == (n_test,)
+    assert info["delay_count"] == 5
+
+    # Online step/update/expire_before with 1-ns datetime64[ns] timestamps
+    tracker.reset_online(dt_min=np.timedelta64(1, "ns"))
+    for j in range(10):
+        tracker.step(ts_1ns[n_fit + n_cal + j], int(ph[n_fit + n_cal + j]), wkday_phase=int(wk[n_fit + n_cal + j]))
+
+    # Unresolved horizon on 1-ns timestamps raises LeakageError
+    with pytest.raises(LeakageError):
+        tracker.update(
+            ts_1ns[n_fit + n_cal + 6],
+            float(res[n_fit + n_cal + 6]),
+            horizon=np.timedelta64(5, "ns"),
+            current_timestamp=ts_1ns[n_fit + n_cal + 9],
+        )
+
+    # Resolved update succeeds
+    tracker.update(
+        ts_1ns[n_fit + n_cal + 4],
+        float(res[n_fit + n_cal + 4]),
+        horizon=np.timedelta64(5, "ns"),
+        current_timestamp=ts_1ns[n_fit + n_cal + 9],
+    )
+    dropped = tracker.expire_before(ts_1ns[n_fit + n_cal + 3])
+    assert dropped == 3
+    assert tracker.dropped_pending_count_ == 3
+
+    # Hourly datetime64 timestamps + timedelta64(24, "h") horizon => delay_count == 24
+    ts_hourly = np.datetime64("2026-12-28T09:00:00", "ns") + np.arange(n_test, dtype="timedelta64[h]").astype(
+        "timedelta64[ns]"
+    )
+    _, info_h = tracker.track(
+        res[n_fit + n_cal :],
+        ph[n_fit + n_cal :],
+        ts_hourly,
+        horizon=np.timedelta64(24, "h"),
+        test_wkday_phases=wk[n_fit + n_cal :],
+    )
+    assert info_h["delay_count"] == 24
+
+    # Mixing datetime64 and numeric timestamps strictly raises ValueError
+    with pytest.raises(ValueError, match="mix"):
+        tracker.track(
+            res[n_fit + n_cal :],
+            ph[n_fit + n_cal :],
+            np.arange(n_test, dtype=np.float64),
+            horizon=2,
+            test_wkday_phases=wk[n_fit + n_cal :],
+        )
+    with pytest.raises(ValueError, match="mix"):
+        tracker.step(100.0, 0, wkday_phase=0)
+
+    # timedelta64 horizon forbidden on numeric tracker
+    num_tracker = DelayBlockTracker(alpha=0.10, period=24)
+    num_tracker.fit_scale(res[:n_fit], ph[:n_fit], fit_timestamps=np.arange(n_fit, dtype=np.float64))
+    num_tracker.calibrate(res[n_fit : n_fit + n_cal], ph[n_fit : n_fit + n_cal])
+    with pytest.raises(ValueError, match="timedelta64"):
+        num_tracker.track(
+            res[n_fit + n_cal :],
+            ph[n_fit + n_cal :],
+            np.arange(n_test, dtype=np.float64),
+            horizon=np.timedelta64(1, "h"),
+        )
+
+
+def test_delay_block_tracker_max_pending_expire_before_and_timestamp_tol() -> None:
+    res, ph, wk, ts = _generate_periodic_shift_series(320, seed=71)
+    tracker = DelayBlockTracker(alpha=0.10, period=24, max_pending=5, timestamp_tol=0.25)
+    tracker.fit_scale(res[:160], ph[:160], fit_wkday_phases=wk[:160], fit_timestamps=ts[:160])
+    tracker.calibrate(res[160:240], ph[160:240], cal_wkday_phases=wk[160:240], cal_timestamps=ts[160:240])
+    tracker.reset_online(dt_min=1.0)
+
+    # Simulate stream with missing feedback -> pending queue stays bounded at max_pending=5
+    for k in range(12):
+        tracker.step(float(k), int(ph[240 + k]), wkday_phase=int(wk[240 + k]))
+        assert len(tracker._pending) <= 5
+    assert tracker.dropped_pending_count_ == 7
+
+    # Expire older entries explicitly
+    assert tracker.expire_before(9.0) == 2
+    assert tracker.dropped_pending_count_ == 9
+
+    # Pending keys now: 9.0, 10.0, 11.0
+    # Dual causal non-lookahead check: matched_ts=10.0, origin_ts=9.8, horizon=2, cur=11.0
+    # Note origin_ts + 2 = 11.8 > 11.0 (caught), AND test boundary cur=11.9 where
+    # origin_ts + 2 = 11.8 <= 11.9 (would pass origin check!) but matched_ts + 2 = 12.0 > 11.9!
+    tracker.step(11.9, int(ph[252]), wkday_phase=int(wk[252]))
+    with pytest.raises(LeakageError):
+        tracker.update(9.8, float(res[250]), horizon=2, current_timestamp=11.9)
+
+    # Ambiguous tolerance match (two pending entries within 0.25 of 11.85: 11.9 and 12.0)
+    tracker.step(12.0, int(ph[253]), wkday_phase=int(wk[253]))
+    tracker.step(13.0, int(ph[254]), wkday_phase=int(wk[254]))
+    with pytest.raises(ValueError, match="Ambiguous"):
+        tracker.update(11.85, float(res[250]), horizon=1, current_timestamp=13.0)
+
+    # step(13.0) reached max_pending=5 and evicted 9.0 FIFO (dropped_pending_count_ == 10);
+    # pending keys are now 10.0, 11.0, 11.9, 12.0, 13.0
+    assert tracker.dropped_pending_count_ == 10
+    tracker.update(10.1, float(res[250]), horizon=2, current_timestamp=13.0)
+    assert 10.0 not in tracker._pending
+
+    # reset_online() resets dropped_pending_count_
+    tracker.reset_online()
+    assert tracker.dropped_pending_count_ == 0
+
+
+@pytest.mark.parametrize("horizon", [1, 4, 24])
+@pytest.mark.parametrize("is_2d", [False, True])
+def test_delay_block_tracker_offline_online_parity_exact_k(horizon: int, is_2d: bool) -> None:
+    rng = np.random.default_rng(1000 + horizon + int(is_2d))
+    n_fit, n_cal, n_steps = 80, 50, 60
+    shape_fit = (n_fit, 2) if is_2d else (n_fit,)
+    shape_cal = (n_cal, 2) if is_2d else (n_cal,)
+    shape_test = (n_steps, 2) if is_2d else (n_steps,)
+
+    r_fit = np.abs(rng.normal(0.0, 1.0, size=shape_fit))
+    r_cal = np.abs(rng.normal(0.0, 1.0, size=shape_cal))
+    r_test = np.abs(rng.normal(0.0, 1.0, size=shape_test))
+    p_fit = np.arange(n_fit, dtype=np.int64) % 24
+    p_cal = np.arange(n_cal, dtype=np.int64) % 24
+    p_test = np.arange(n_steps, dtype=np.int64) % 24
+    orig = np.arange(n_steps, dtype=np.float64)
+
+    tracker = DelayBlockTracker(
+        alpha=0.10, period=24, granularity="phase", eta_blk=0.30, normalize_by_delay=False
+    )
+    tracker.fit_scale(r_fit, p_fit)
+    tracker.calibrate(r_cal, p_cal)
+
+    q_offline, _ = tracker.track(r_test, p_test, orig, horizon=horizon + 1)
+    tracker.reset_online(dt_min=1.0)
+    q_online = []
+    for j in range(n_steps):
+        q_online.append(tracker.step(orig[j], int(p_test[j])))
+        if j >= horizon:
+            tracker.update(orig[j - horizon], r_test[j - horizon], horizon=horizon, current_timestamp=orig[j])
+
+    np.testing.assert_allclose(np.asarray(q_online, dtype=np.float64), q_offline, atol=1e-12, rtol=1e-12)
+
+
+@given(
+    n_steps=st.integers(min_value=15, max_value=45),
+    horizon=st.sampled_from([1, 4, 12]),
+    is_2d=st.booleans(),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+@settings(max_examples=25)
+def test_delay_block_tracker_offline_online_parity(
+    n_steps: int, horizon: int, is_2d: bool, seed: int
+) -> None:
+    rng = np.random.default_rng(seed)
+    n_fit, n_cal = 60, 40
+    shape_fit = (n_fit, 2) if is_2d else (n_fit,)
+    shape_cal = (n_cal, 2) if is_2d else (n_cal,)
+    shape_test = (n_steps, 2) if is_2d else (n_steps,)
+
+    r_fit = np.abs(rng.normal(0.0, 1.0, size=shape_fit))
+    r_cal = np.abs(rng.normal(0.0, 1.0, size=shape_cal))
+    r_test = np.abs(rng.normal(0.0, 1.0, size=shape_test))
+    r_fit.setflags(write=False)
+    r_cal.setflags(write=False)
+    r_test.setflags(write=False)
+
+    p_fit = np.arange(n_fit, dtype=np.int64) % 24
+    p_cal = np.arange(n_cal, dtype=np.int64) % 24
+    p_test = np.arange(n_steps, dtype=np.int64) % 24
+    orig = np.arange(n_steps, dtype=np.float64)
+
+    tracker = DelayBlockTracker(
+        alpha=0.10, period=24, granularity="phase", eta_blk=0.30, normalize_by_delay=False
+    )
+    tracker.fit_scale(r_fit, p_fit)
+    tracker.calibrate(r_cal, p_cal)
+
+    # In track(), feedback resolving at orig[j] updates before emitting hw[j];
+    # in online step() -> update(..., current_timestamp=orig[j]), feedback updates for j + 1.
+    q_offline, _ = tracker.track(r_test, p_test, orig, horizon=horizon + 1)
+
+    tracker.reset_online(dt_min=1.0)
+    q_online = []
+    for j in range(n_steps):
+        hw = tracker.step(orig[j], int(p_test[j]))
+        q_online.append(hw)
+        if j >= horizon:
+            tracker.update(orig[j - horizon], r_test[j - horizon], horizon=horizon, current_timestamp=orig[j])
+
+    np.testing.assert_allclose(np.asarray(q_online, dtype=np.float64), q_offline, atol=1e-12, rtol=1e-12)
+
+
 def test_calselect_plus_and_matched_clock_controls() -> None:
     res, ph, wk, ts = _generate_periodic_shift_series(600, seed=17)
 
@@ -159,6 +386,42 @@ def test_calselect_plus_and_matched_clock_controls() -> None:
     hw = csp.half_widths(ph[480:], test_wkday_phases=wk[480:])
     assert hw.shape == (120,)
     assert np.all(np.isfinite(hw) & (hw > 0.0))
+
+    # Multi-fold chronological CV mode
+    csp_cv = CalSelectPlus(alpha=0.10, period=24, coarse_groups=5)
+    csp_cv.fit(res[:480], ph[:480], full_wkday_phases=wk[:480], timestamps=ts[:480], n_folds=3)
+    hw_cv = csp_cv.half_widths(ph[480:], test_wkday_phases=wk[480:])
+    assert hw_cv.shape == (120,)
+    assert np.all(np.isfinite(hw_cv) & (hw_cv > 0.0))
+
+    # Non-lookahead check: n_folds=2 uses expanding chronological folds
+    # fold 0: [0, 160) -> [160, 320), fold 1: [0, 320) -> [320, 480).
+    csp_2fold = CalSelectPlus(alpha=0.10, period=24, coarse_groups=5).fit(
+        res[:480], ph[:480], full_wkday_phases=wk[:480], n_folds=2
+    )
+    csp_f0 = CalSelectPlus(alpha=0.10, period=24, coarse_groups=5).fit(
+        res[:320], ph[:320], full_wkday_phases=wk[:320], n_folds=1
+    )
+    csp_f1 = CalSelectPlus(alpha=0.10, period=24, coarse_groups=5).fit(
+        res[:480],
+        ph[:480],
+        full_wkday_phases=wk[:480],
+        conditioning_indices=np.arange(0, 320),
+        paired_indices=np.arange(320, 480),
+    )
+    for key, val in csp_2fold.validation_scores_.items():
+        assert val == pytest.approx(0.5 * (csp_f0.validation_scores_[key] + csp_f1.validation_scores_[key]))
+
+    with pytest.raises(ValueError, match="n_folds"):
+        csp_cv.fit(res[:480], ph[:480], n_folds=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="n_folds"):
+        csp_cv.fit(
+            res[:480],
+            ph[:480],
+            conditioning_indices=np.arange(0, 240),
+            paired_indices=np.arange(240, 480),
+            n_folds=2,
+        )
 
     # Non-monotonic timestamps raise ValueError
     bad_ts = ts[:480].copy()
@@ -189,7 +452,7 @@ def test_calselect_plus_and_matched_clock_controls() -> None:
     assert alias_ctrl.half_widths(ph[480:], wkday_phases=wk[480:]).shape == (120,)
 
 
-def test_weighted_conformal_quantile_uniform_and_insufficient_weight() -> None:
+def test_weighted_conformal_quantile_uniform_and_chunked_parity() -> None:
     scores = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
     weights = np.ones(5)
     # With n=5, uniform weights, alpha=0.2: ceil(6 * 0.8) = 5 -> 5.0
@@ -209,3 +472,43 @@ def test_weighted_conformal_quantile_uniform_and_insufficient_weight() -> None:
     q_mat = np.asarray(weighted_conformal_quantile(scores_2d, w_mat, alpha=0.20, test_weight=1.0))
     assert q_mat.shape == (2, 2)
     np.testing.assert_allclose(q_mat[1], np.array([4.0, 8.0]))
+
+    # Multi-chunk 1D vectorized path matches 2D (n, 1) path bit-for-bit
+    rng = np.random.default_rng(1234)
+    n_cal, nq = 600, 4500  # 600 * 4500 = 2.7M > 2M chunk threshold
+    s1d = rng.uniform(0.0, 10.0, size=n_cal)
+    w_big = rng.uniform(0.1, 2.0, size=(nq, n_cal))
+    q_1d = np.asarray(weighted_conformal_quantile(s1d, w_big, alpha=0.10))
+    q_2d = np.asarray(weighted_conformal_quantile(s1d[:, None], w_big, alpha=0.10))[:, 0]
+    np.testing.assert_array_equal(q_1d, q_2d)
+
+    with pytest.raises(LeakageError):
+        weighted_conformal_quantile(GuardedLabels(scores), weights, alpha=0.20)
+
+
+@given(
+    scores=arrays(
+        dtype=np.float64,
+        shape=st.integers(min_value=5, max_value=40),
+        elements=st.floats(min_value=0.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+    ),
+    scale=st.floats(min_value=0.01, max_value=50.0),
+    w_scale=st.floats(min_value=0.01, max_value=50.0),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+@settings(max_examples=50)
+def test_weighted_conformal_quantile_scale_and_weight_invariance(
+    scores: np.ndarray, scale: float, w_scale: float, seed: int
+) -> None:
+    rng = np.random.default_rng(seed)
+    weights = rng.uniform(0.1, 5.0, size=scores.size)
+    q_base = float(weighted_conformal_quantile(scores, weights, alpha=0.15))
+    q_scaled_s = float(weighted_conformal_quantile(scores * scale, weights, alpha=0.15))
+    q_scaled_w = float(weighted_conformal_quantile(scores, weights * w_scale, alpha=0.15))
+
+    if math.isinf(q_base):
+        assert math.isinf(q_scaled_s)
+        assert math.isinf(q_scaled_w)
+    else:
+        assert q_scaled_s == pytest.approx(scale * q_base, rel=1e-12, abs=1e-12)
+        assert q_scaled_w == pytest.approx(q_base, rel=1e-12, abs=1e-12)

@@ -7,9 +7,29 @@ import math
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from hypothesis.extra.numpy import arrays
 
 from confloop import MondrianHorizonCalibrator, pac_beta_binomial_quantile
+from confloop.contracts import GuardedLabels, LeakageError
 from confloop.mondrian import MondrianTable
+
+
+def _reference_pac_beta_binomial_quantile(scores: np.ndarray, alpha: float, delta: float) -> float:
+    m, target = scores.size, 1.0 - delta
+    log_q, log_a, lgamma_m1 = math.log(1.0 - alpha), math.log(alpha), math.lgamma(m + 1)
+    ordered, cdf = np.sort(scores), 0.0
+    for j in range(m):
+        cdf += math.exp(
+            min(
+                lgamma_m1 - math.lgamma(j + 1) - math.lgamma(m - j + 1) + j * log_q + (m - j) * log_a,
+                0.0,
+            )
+        )
+        if cdf >= target:
+            return float(ordered[j])
+    return math.inf
 
 
 def test_pac_beta_binomial_quantile_1000_mc_draws() -> None:
@@ -38,6 +58,94 @@ def test_pac_beta_binomial_quantile_1000_mc_draws() -> None:
 
     with pytest.raises(ValueError, match="empty"):
         pac_beta_binomial_quantile(np.empty(0), alpha=0.10, delta=0.05)
+
+
+def test_pac_beta_binomial_quantile_differential_and_large_m() -> None:
+    """O(log m) betainc binary search matches direct Binomial PMF sum and handles m = 200_000."""
+    rng = np.random.default_rng(919)
+    for m in (1, 2, 7, 35, 120, 350, 500):
+        scores = rng.uniform(0.0, 10.0, size=m)
+        for alpha in (0.01, 0.10, 0.25, 0.50):
+            for delta in (0.01, 0.05, 0.20):
+                got = pac_beta_binomial_quantile(scores, alpha=alpha, delta=delta)
+                ref = _reference_pac_beta_binomial_quantile(scores, alpha=alpha, delta=delta)
+                if math.isinf(ref):
+                    assert math.isinf(got)
+                else:
+                    assert got == pytest.approx(ref, rel=0.0, abs=0.0)
+
+    large_scores = np.linspace(0.0, 1.0, 200_000, dtype=np.float64)
+    large_scores.setflags(write=False)
+    q_tight = pac_beta_binomial_quantile(large_scores, alpha=0.10, delta=0.01)
+    q_loose = pac_beta_binomial_quantile(large_scores, alpha=0.10, delta=0.20)
+    assert math.isfinite(q_tight)
+    assert math.isfinite(q_loose)
+    assert q_tight >= q_loose
+    assert 0.899 <= q_tight <= 0.905
+
+
+@given(
+    scores=arrays(
+        dtype=np.float64,
+        shape=st.integers(min_value=20, max_value=120),
+        elements=st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+    ),
+    alpha1=st.floats(min_value=0.02, max_value=0.45),
+    alpha2=st.floats(min_value=0.02, max_value=0.45),
+    delta1=st.floats(min_value=0.02, max_value=0.45),
+    delta2=st.floats(min_value=0.02, max_value=0.45),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+@settings(max_examples=60)
+def test_pac_quantile_monotonicity_and_permutation_invariance(
+    scores: np.ndarray,
+    alpha1: float,
+    alpha2: float,
+    delta1: float,
+    delta2: float,
+    seed: int,
+) -> None:
+    a_lo, a_hi = min(alpha1, alpha2), max(alpha1, alpha2)
+    d_lo, d_hi = min(delta1, delta2), max(delta1, delta2)
+
+    q_alo = pac_beta_binomial_quantile(scores, alpha=a_lo, delta=d_lo)
+    q_ahi = pac_beta_binomial_quantile(scores, alpha=a_hi, delta=d_lo)
+    assert q_alo >= q_ahi
+
+    q_dhi = pac_beta_binomial_quantile(scores, alpha=a_lo, delta=d_hi)
+    assert q_alo >= q_dhi
+
+    perm = np.random.default_rng(seed).permutation(scores)
+    assert pac_beta_binomial_quantile(perm, alpha=a_lo, delta=d_lo) == pac_beta_binomial_quantile(
+        scores, alpha=a_lo, delta=d_lo
+    )
+
+
+@given(
+    n_cal=st.integers(min_value=120, max_value=240),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+@settings(max_examples=25)
+def test_mondrian_properties_predict_interval_and_table_roundtrip(n_cal: int, seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    pred = rng.normal(0.0, 2.0, size=n_cal)
+    spread = rng.uniform(0.1, 2.0, size=n_cal)
+    y = pred + rng.normal(0.0, 0.5, size=n_cal) * spread
+
+    cal = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
+    tbl = cal.fit_horizon(1, pred, y, spread)
+
+    test_p = rng.normal(0.0, 2.0, size=30)
+    test_s = rng.uniform(0.1, 2.0, size=30)
+    widths = cal.scale(1, test_p, test_s)
+    lo, hi = cal.predict_interval(1, test_p, test_s)
+    np.testing.assert_allclose(hi - test_p, widths)
+    np.testing.assert_allclose(test_p - lo, widths)
+
+    restored = MondrianTable.from_dict(json.loads(json.dumps(tbl.to_dict())))
+    np.testing.assert_allclose(restored.scale(test_p, test_s), tbl.scale(test_p, test_s))
+    assert not restored.bin_edges.flags.writeable
+    assert not restored.scales.flags.writeable
 
 
 def test_mondrian_per_stratum_minimum_coverage() -> None:
@@ -137,7 +245,7 @@ def test_mondrian_cal_val_only_scale_and_edge_fitting() -> None:
     np.testing.assert_allclose(c1, c2)
 
 
-def test_mondrian_table_to_dict_from_dict_roundtrip() -> None:
+def test_mondrian_table_to_dict_from_dict_roundtrip_and_schema_version() -> None:
     rng = np.random.default_rng(55)
     n_cal = 240
     pred = rng.normal(size=n_cal)
@@ -155,7 +263,9 @@ def test_mondrian_table_to_dict_from_dict_roundtrip() -> None:
         unit_ids=[f"ep_{i}" for i in range(n_cal)],
     )
 
-    payload = json.loads(json.dumps(table.to_dict()))
+    raw_dict = table.to_dict()
+    assert raw_dict["schema_version"] == 1
+    payload = json.loads(json.dumps(raw_dict))
     restored = MondrianTable.from_dict(payload)
 
     assert restored.horizon == table.horizon
@@ -167,8 +277,21 @@ def test_mondrian_table_to_dict_from_dict_roundtrip() -> None:
     assert restored.u_max == pytest.approx(table.u_max)
     assert restored.u1_scale == pytest.approx(table.u1_scale)
     assert restored.u2_scale == pytest.approx(table.u2_scale)
+    assert restored.asymmetric is False
     np.testing.assert_allclose(restored.bin_edges, table.bin_edges)
     np.testing.assert_allclose(restored.scales, table.scales)
+
+    # Backwards-compatible default when schema_version is absent
+    legacy_payload = dict(payload)
+    legacy_payload.pop("schema_version")
+    legacy_restored = MondrianTable.from_dict(legacy_payload)
+    np.testing.assert_allclose(legacy_restored.scales, table.scales)
+
+    # Unknown schema_version is rejected
+    bad_payload = dict(payload)
+    bad_payload["schema_version"] = 99
+    with pytest.raises(ValueError, match="schema_version"):
+        MondrianTable.from_dict(bad_payload)
 
     test_pred = np.array([-1.0, 0.0, 1.5])
     test_spread = np.array([0.4, 0.8, 1.2])
@@ -178,14 +301,116 @@ def test_mondrian_table_to_dict_from_dict_roundtrip() -> None:
     )
 
 
-def test_mondrian_duplicate_and_overlapping_unit_ids_raise() -> None:
+def test_mondrian_asymmetric_signed_residuals_and_cqr_bounds() -> None:
+    rng = np.random.default_rng(808)
+    n_cal, n_test = 600, 1000
+    pred = rng.uniform(-2.0, 2.0, size=n_cal)
+    spread = np.full(n_cal, 0.5)
+    # Strongly right-skewed noise: mostly small negative errors, heavy positive tail
+    noise = (rng.exponential(scale=1.5, size=n_cal) - 0.3) * spread
+    y = pred + noise
+
+    cal = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
+    tbl = cal.fit_horizon(horizon=2, pred_returns=pred, target_returns=y, raw_spreads=spread, signed_residuals=True)
+    assert tbl.asymmetric is True
+    assert tbl.scales_lower is not None
+    assert tbl.scales_upper is not None
+    assert not tbl.scales_lower.flags.writeable
+    assert not tbl.scales_upper.flags.writeable
+    np.testing.assert_allclose(tbl.scales, np.maximum(tbl.scales_lower, tbl.scales_upper))
+    assert np.all(tbl.scales_upper > tbl.scales_lower)
+
+    test_pred = rng.uniform(-2.0, 2.0, size=n_test)
+    test_spread = np.full(n_test, 0.5)
+    test_y = test_pred + (rng.exponential(scale=1.5, size=n_test) - 0.3) * test_spread
+
+    lo_w, hi_w = tbl.scale_bounds(test_pred, test_spread)
+    lo, hi = cal.predict_interval(2, test_pred, test_spread)
+    np.testing.assert_allclose(lo, test_pred - lo_w)
+    np.testing.assert_allclose(hi, test_pred + hi_w)
+    assert np.all(lo <= hi)
+
+    cov = cal.stratum_coverage(2, test_pred, test_y, test_spread)
+    assert min(cov.values()) >= 1.0 - 0.10 - 0.02
+
+    # Round-trip preserves asymmetric bounds
+    restored_tbl = MondrianTable.from_dict(json.loads(json.dumps(tbl.to_dict())))
+    assert restored_tbl.asymmetric is True
+    r_lo_w, r_hi_w = restored_tbl.scale_bounds(test_pred, test_spread)
+    np.testing.assert_allclose(r_lo_w, lo_w)
+    np.testing.assert_allclose(r_hi_w, hi_w)
+
+
+def test_mondrian_calibrator_to_dict_from_dict_roundtrip() -> None:
+    rng = np.random.default_rng(909)
+    n_cal = 240
+    pred = rng.normal(size=n_cal)
+    u1 = rng.uniform(0.3, 1.2, size=n_cal)
+    u2 = rng.uniform(1.0, 4.0, size=n_cal)
+    y = pred + rng.normal(scale=0.6, size=n_cal)
+
+    cal = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
+    cal.fit_uncertainty_scales(u1, u2, unit_ids=[f"sc_{i}" for i in range(n_cal)])
+    cal.fit_horizon(1, pred, y, u1=u1, u2=u2, unit_ids=[f"h1_{i}" for i in range(n_cal)])
+    cal.fit_horizon(4, pred, y, raw_spreads=np.ones(n_cal), signed_residuals=True, unit_ids=[f"h4_{i}" for i in range(n_cal)])
+
+    # Default omits unit IDs
+    anon_dict = cal.to_dict()
+    assert anon_dict["schema_version"] == 1
+    assert "fitted_unit_ids" not in anon_dict
+    assert "seen_scale_units" not in anon_dict
+    restored_anon = MondrianHorizonCalibrator.from_dict(json.loads(json.dumps(anon_dict)))
+    assert restored_anon.horizons == (1, 4)
+    assert restored_anon.fitted_unit_ids_[1] == frozenset()
+
+    test_p = np.array([-1.0, 0.0, 1.2])
+    test_s = np.array([0.4, 0.8, 1.1])
+    lo1, hi1 = cal.predict_interval(4, test_p, test_s)
+    lo2, hi2 = restored_anon.predict_interval(4, test_p, test_s)
+    np.testing.assert_allclose(lo1, lo2)
+    np.testing.assert_allclose(hi1, hi2)
+    np.testing.assert_allclose(
+        cal.combine_uncertainty(np.array([0.5, 1.0]), np.array([2.0, 3.0])),
+        restored_anon.combine_uncertainty(np.array([0.5, 1.0]), np.array([2.0, 3.0])),
+    )
+
+    # include_unit_ids=True preserves frozensets and scale unit tracking
+    full_dict = cal.to_dict(include_unit_ids=True)
+    restored_full = MondrianHorizonCalibrator.from_dict(json.loads(json.dumps(full_dict)))
+    assert restored_full.fitted_unit_ids_[1] == frozenset(f"h1_{i}" for i in range(n_cal))
+    assert "sc_0" in restored_full._seen_scale_units
+    with pytest.raises(ValueError, match="Overlapping"):
+        restored_full.predict_interval(1, test_p, test_s, unit_ids=["h1_0", "t1", "t2"])
+
+    # Non-JSON-primitive unit IDs raise TypeError when include_unit_ids=True
+    cal_tuple = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
+    cal_tuple.fit_horizon(1, pred, y, np.ones(n_cal), unit_ids=[("ep", i) for i in range(n_cal)])
+    with pytest.raises(TypeError, match="JSON primitives"):
+        cal_tuple.to_dict(include_unit_ids=True)
+
+    bad_cal = dict(anon_dict)
+    bad_cal["schema_version"] = 2
+    with pytest.raises(ValueError, match="schema_version"):
+        MondrianHorizonCalibrator.from_dict(bad_cal)
+
+
+def test_mondrian_duplicate_overlapping_guarded_and_readonly_inputs() -> None:
     rng = np.random.default_rng(77)
     n_cal = 200
     pred = rng.normal(size=n_cal)
     spread = np.ones(n_cal)
     y = pred + 0.2 * rng.normal(size=n_cal)
+    pred.setflags(write=False)
+    spread.setflags(write=False)
+    y.setflags(write=False)
 
     calibrator = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
+
+    # Boolean / GuardedLabels validation
+    with pytest.raises(ValueError, match="n_strata"):
+        MondrianHorizonCalibrator(n_strata=True)  # type: ignore[arg-type]
+    with pytest.raises(LeakageError):
+        calibrator.fit_horizon(1, pred, GuardedLabels(y), spread)
 
     # Intra-split duplicate unit IDs
     dup_ids = [f"u_{i}" for i in range(n_cal - 1)] + ["u_0"]
@@ -207,7 +432,7 @@ def test_mondrian_duplicate_and_overlapping_unit_ids_raise() -> None:
             val_unit_ids=val_ids,
         )
 
-    # Valid fit then overlapping test unit_ids
+    # Valid fit on read-only arrays then overlapping test unit_ids
     calibrator.fit_horizon(1, pred, y, spread, unit_ids=cal_ids)
     with pytest.raises(ValueError, match="Overlapping"):
         calibrator.scale(1, pred[:5], spread[:5], unit_ids=["u_1", "t1", "t2", "t3", "t4"])
