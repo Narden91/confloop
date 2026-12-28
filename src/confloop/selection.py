@@ -196,6 +196,7 @@ def bh_fcr_intervals(
         raise ValueError(f"selected_index must be 1D; got shape {raw_sel.shape}.")
     if raw_sel.dtype == np.bool_:
         raise ValueError("selected_index must contain non-bool integer indices, not booleans.")
+    sel: IndexArray
     if raw_sel.size == 0:
         sel = np.empty((0,), dtype=np.intp)
     else:
@@ -216,6 +217,7 @@ def bh_fcr_intervals(
     alpha_fcr = min(1.0, q_f * float(sel.size) / float(n_test_i))
     m = res.size
     k = math.ceil((m + 1) * (1.0 - alpha_fcr))
+    half: FloatArray
     if k > m:
         half = np.full(sel.size, math.inf, dtype=np.float64)
         return np.asarray(means[sel] - half, dtype=np.float64), np.asarray(means[sel] + half, dtype=np.float64)
@@ -326,6 +328,7 @@ class BatchConformalSelector:
         discovery_index = np.sort(test_i[bh_select(pvalues, self.q)]).astype(np.intp, copy=False)
         thin_selected = uniform_thin(discovery_index, cap, self.rng)
         rank_cap = min(cap, int(discovery_index.size))
+        rank_selected: IndexArray
         if rank_cap == 0:
             rank_selected = np.empty((0,), dtype=np.intp)
         else:

@@ -144,6 +144,7 @@ def fdp_fcr(
     reject_guarded(raw_sel, context="selected")
     if raw_sel.ndim != 1:
         raise ValueError("selected must be a 1D boolean mask or 1D index array.")
+    idx: NDArray[np.intp]
     if raw_sel.size == 0:
         idx = np.empty((0,), dtype=np.intp)
     elif raw_sel.dtype == np.bool_:

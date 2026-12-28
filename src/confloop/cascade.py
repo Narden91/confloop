@@ -311,6 +311,7 @@ class GuardBandDeferral:
                 lo_out[fin] = mid - w_tot
                 hi_out[fin] = mid + w_tot
 
+        tur_out: NDArray[np.float64]
         if self.u_ref == 0.0:
             tur_out = np.full(n, math.inf, dtype=np.float64)
         elif u_ai_arr is not None:
@@ -321,6 +322,7 @@ class GuardBandDeferral:
         s_lo = (lo_out < self.tolerance_low) & (self.tolerance_low <= hi_out)
         s_hi = (lo_out <= self.tolerance_high) & (self.tolerance_high < hi_out)
 
+        decisions: NDArray[Any]
         if n == 0:
             decisions = np.empty(0, dtype="<U6")
         else:

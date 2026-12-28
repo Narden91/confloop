@@ -312,13 +312,16 @@ class DelayBlockTracker(_PhaseBase):
         log_r = np.log(np.maximum(res, float(np.quantile(pos, 0.01)) if pos.size > 0 else 1e-8))
         l_glob, lam = log_r.mean(axis=0, dtype=np.float64), self.scale_shrinkage
         if gran == "flat":
-            return np.maximum(np.exp(l_glob), self.scale_floor)[None, ...]
+            return np.asarray(np.maximum(np.exp(l_glob), self.scale_floor)[None, ...], dtype=np.float64)
         if gran == "phase_wkday":
             assert wkday is not None
             ld = _shrunk_log_scales(log_r, wkday % self.period, self.period, l_glob, lam)
-            return np.maximum(np.exp(_shrunk_log_scales(log_r, wkday, 2 * self.period, np.concatenate([ld, ld]), lam)), self.scale_floor)
+            return np.asarray(
+                np.maximum(np.exp(_shrunk_log_scales(log_r, wkday, 2 * self.period, np.concatenate([ld, ld]), lam)), self.scale_floor),
+                dtype=np.float64,
+            )
         bins, n_bins = self._bin_ids(gran, phases, wkday)
-        return np.maximum(np.exp(_shrunk_log_scales(log_r, bins, n_bins, l_glob, lam)), self.scale_floor)
+        return np.asarray(np.maximum(np.exp(_shrunk_log_scales(log_r, bins, n_bins, l_glob, lam)), self.scale_floor), dtype=np.float64)
 
     def _require_cal(self) -> tuple[FloatArray, FloatArray, str]:
         if self.scales_ is None or self.norm_quantile_ is None or self.selected_granularity_ is None:

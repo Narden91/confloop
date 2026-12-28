@@ -349,7 +349,7 @@ class MondrianHorizonCalibrator:
     ) -> tuple[int, FloatArray, list[NDArray[np.intp]]]:
         m = preds.size
         if bin_edges is not None:
-            edges = np.asarray(bin_edges, dtype=np.float64).reshape(-1)
+            edges: FloatArray = np.asarray(bin_edges, dtype=np.float64).reshape(-1)
             if (edges.size > 0 and not np.all(np.isfinite(edges))) or (
                 edges.size > 1 and np.any(np.diff(edges) < 0.0)
             ):
