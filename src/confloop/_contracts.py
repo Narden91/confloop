@@ -1,0 +1,209 @@
+"""Shared internal anti-leakage, unit-ID, timestamp, and RNG contracts."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from numpy.typing import ArrayLike, DTypeLike, NDArray
+
+
+class LeakageError(RuntimeError):
+    """Raised when guarded diagnostic labels or future timestamps enter calibration or control state."""
+
+
+class GuardedLabels:
+    """Read-only wrapper that blocks held-out diagnostic/oracle labels from model or calibrator code."""
+
+    __array_ufunc__ = None
+    __slots__ = ("_data", "_tag")
+
+    def __init__(self, data: ArrayLike, *, tag: str = "diagnostic") -> None:
+        if isinstance(data, GuardedLabels):
+            raise LeakageError("Nested GuardedLabels cannot be unwrapped outside metrics.")
+        arr = np.array(data, copy=True)
+        arr.setflags(write=False)
+        self._data = arr
+        self._tag = str(tag)
+
+    @property
+    def tag(self) -> str:
+        return self._tag
+
+    def reveal_for_metrics(self) -> NDArray[Any]:
+        """Return read-only view exclusively for read-only evaluation functions."""
+        return self._data
+
+    def _block(self) -> Any:
+        raise LeakageError(
+            f"Guarded '{self._tag}' labels cannot enter calibrator, selector, or optimizer state."
+        )
+
+    def __array__(self, dtype: DTypeLike | None = None, copy: bool | None = None) -> NDArray[Any]:
+        return self._block()  # type: ignore[no-any-return]
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._block()
+
+    def __iter__(self) -> Any:
+        return self._block()
+
+    def __len__(self) -> int:
+        return int(self._block())
+
+    def __float__(self) -> float:
+        return float(self._block())
+
+    def __bool__(self) -> bool:
+        return bool(self._block())
+
+    def tolist(self) -> Any:
+        return self._block()
+
+    def __repr__(self) -> str:
+        return f"GuardedLabels(shape={self._data.shape}, dtype={self._data.dtype}, tag={self._tag!r})"
+
+
+def reject_guarded(*values: Any, context: str = "") -> None:
+    """Raise LeakageError if any argument (or nested container) holds GuardedLabels."""
+    stack: list[Any] = list(values)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, GuardedLabels):
+            where = f" in {context}" if context else ""
+            raise LeakageError(
+                f"Guarded '{item.tag}' labels cannot enter calibrator, selector, or optimizer state{where}."
+            )
+        if isinstance(item, Mapping):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (tuple, list, set, frozenset)):
+            stack.extend(item)
+
+
+def unwrap_diagnostic_array(values: Any, *, dtype: DTypeLike | None = None) -> NDArray[Any]:
+    """Convert raw ArrayLike or GuardedLabels into a NumPy array for read-only diagnostics."""
+    raw = values.reveal_for_metrics() if isinstance(values, GuardedLabels) else values
+    return np.asarray(raw, dtype=dtype)
+
+
+def validate_probability(
+    value: float,
+    name: str = "alpha",
+    *,
+    open_low: bool = True,
+    open_high: bool = True,
+) -> float:
+    """Validate scalar probability in (0, 1) or [0, 1] and reject GuardedLabels."""
+    reject_guarded(value, context=name)
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a real number, not bool.")
+    val = float(value)
+    low_ok = val > 0.0 if open_low else val >= 0.0
+    high_ok = val < 1.0 if open_high else val <= 1.0
+    if not (math.isfinite(val) and low_ok and high_ok):
+        left = "(" if open_low else "["
+        right = ")" if open_high else "]"
+        raise ValueError(f"{name} must lie in {left}0, 1{right}; got {value!r}.")
+    return val
+
+
+def check_disjoint_units(
+    unit_ids: Sequence[Hashable],
+    *,
+    seen_units: AbstractSet[Hashable] | None = None,
+    allow_duplicates: bool = False,
+    context: str = "calibration",
+) -> tuple[tuple[Hashable, ...], frozenset[Hashable]]:
+    """Validate unit/episode IDs have no intra-split duplicates or cross-split overlap."""
+    reject_guarded(unit_ids, context=context)
+    if isinstance(unit_ids, (str, bytes)):
+        raise TypeError(f"unit_ids for {context} must be a sequence of IDs, not {type(unit_ids).__name__}.")
+    ids = tuple(unit_ids)
+    unique_ids = frozenset(ids)
+    if not allow_duplicates:
+        if len(unique_ids) != len(ids):
+            raise ValueError(f"Duplicate unit IDs found in {context}; pass allow_duplicates=True to override.")
+        if seen_units is not None:
+            overlap = unique_ids.intersection(seen_units)
+            if overlap:
+                raise ValueError(
+                    f"Overlapping unit IDs between splits in {context}: {len(overlap)} shared unit(s)."
+                )
+    return ids, unique_ids
+
+
+def check_chronological_timestamps(
+    timestamps: ArrayLike,
+    *,
+    strictly_increasing: bool = True,
+    name: str = "timestamps",
+) -> NDArray[np.float64]:
+    """Validate a finite 1D non-empty chronological timestamp vector in float64."""
+    reject_guarded(timestamps, context=name)
+    raw = np.asarray(timestamps)
+    if raw.ndim != 1 or raw.size == 0:
+        raise ValueError(f"{name} must be a non-empty 1D array.")
+    if np.issubdtype(raw.dtype, np.datetime64):
+        if np.any(np.isnat(raw)):
+            raise ValueError(f"{name} contains NaT entries.")
+        arr = raw.astype("datetime64[ns]").astype(np.float64)
+    else:
+        arr = np.asarray(raw, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"{name} must contain only finite values.")
+    if arr.size > 1:
+        diffs = np.diff(arr)
+        ok = bool(np.all(diffs > 0.0)) if strictly_increasing else bool(np.all(diffs >= 0.0))
+        if not ok:
+            order_desc = "strictly increasing" if strictly_increasing else "non-decreasing"
+            raise ValueError(f"{name} must be {order_desc} to prevent lookahead leakage.")
+    return arr
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedRNGStreams:
+    """Three independent PCG64 generators separating optimization, calibration, and diagnostics."""
+
+    optimizer: np.random.Generator
+    calibrator: np.random.Generator
+    diagnostics: np.random.Generator
+
+    @classmethod
+    def from_seed(cls, seed: int) -> IsolatedRNGStreams:
+        reject_guarded(seed, context="seed")
+        children = np.random.SeedSequence(seed).spawn(3)
+        return cls(
+            optimizer=np.random.default_rng(children[0]),
+            calibrator=np.random.default_rng(children[1]),
+            diagnostics=np.random.default_rng(children[2]),
+        )
+
+
+def make_rng(rng: np.random.Generator | int | None) -> np.random.Generator:
+    """Normalize a Generator, integer seed, or None into an isolated numpy Generator."""
+    reject_guarded(rng, context="rng")
+    if isinstance(rng, np.random.Generator):
+        return rng
+    if rng is None:
+        return np.random.default_rng()
+    if isinstance(rng, (int, np.integer)) and not isinstance(rng, bool):
+        return np.random.default_rng(int(rng))
+    raise TypeError(f"rng must be Generator, int, or None; got {type(rng).__name__}.")
+
+
+__all__ = [
+    "GuardedLabels",
+    "IsolatedRNGStreams",
+    "LeakageError",
+    "check_chronological_timestamps",
+    "check_disjoint_units",
+    "make_rng",
+    "reject_guarded",
+    "unwrap_diagnostic_array",
+    "validate_probability",
+]

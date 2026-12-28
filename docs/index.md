@@ -1,0 +1,33 @@
+# `confloop` Documentation
+
+`confloop` is a pure `NumPy` + `SciPy` library for closed-loop conformal prediction. It implements the statistical operators needed when predictions drive candidate selection, multi-step rollouts, delayed updates, or automated conformity deferral.
+
+## Why Closed-Loop Conformal Prediction?
+
+Standard split-conformal prediction relies on passive, exchangeable samples. Closed-loop systems break exchangeability in four concrete ways:
+
+1. **Capacity-constrained selection**: Ranking discoveries by predicted score breaks post-selection exchangeability and inflates the False Discovery Rate (FDR).
+2. **Correlated trajectories**: Treating correlated rollout steps as independent calibration points understates uncertainty and breaks per-regime coverage.
+3. **Delayed periodic feedback**: Real labels arrive after a lag `K >= 1` while error scale varies periodically over time.
+4. **Distribution shift and decision boundaries**: Fixed thresholds fail under drift, optional stopping inflates false alarms, and intervals straddling physical tolerances require explicit deferral.
+
+`confloop` isolates one focused module for each regime, backed by read-only diagnostic metrics and built-in anti-leakage checks.
+
+## Which Operator Do I Need?
+
+| Closed-Loop Problem | Recommended Operator | Module | Guide |
+| :--- | :--- | :--- | :--- |
+| Select up to `capacity` candidates with conditional FDR `<= q` | `BatchConformalSelector` (`strategy="thin"`) | `confloop.selection` | [Operators](operators.md#1-batch-conformal-selection-confloopselection) |
+| Calibrate per-horizon intervals across regimes with finite-sample PAC bounds | `MondrianHorizonCalibrator` | `confloop.mondrian` | [Operators](operators.md#2-mondrian-horizon-calibration-confloopmondrian) |
+| Track intervals on periodic series with feedback delay `K` | `DelayBlockTracker` (`Phase-ACI+`) | `confloop.tracking` | [Operators](operators.md#3-delayed-feedback-tracking-conflooptracking) |
+| Choose calendar granularity or check clock confounding | `CalSelectPlus`, `MatchedClockControls` | `confloop.tracking` | [Operators](operators.md#3-delayed-feedback-tracking-conflooptracking) |
+| Detect shift under optional stopping and route to fast/backup/human tiers | `BettingCUSUM`, `GuardBandDeferral`, `ConformalCascadeGate` | `confloop.cascade` | [Operators](operators.md#4-shift-detection-and-deferral-confloopcascade) |
+| Evaluate coverage, interval sharpness, FDR/FCR, AURC, or block bootstrap CIs | Metric functions | `confloop.metrics` | [Metrics & Contracts](metrics-and-contracts.md) |
+
+## Documentation Map
+
+- [**Architecture**](architecture.md) — Package layout, pure `NumPy`/`SciPy` boundary, module dependency graph, immutability, serialization, and anti-leakage design.
+- [**Operators Guide**](operators.md) — Mathematical definitions, configuration options, and runnable examples for all four operator modules.
+- [**Validity Boundaries**](validity.md) — Exact vs. PAC vs. anytime-valid vs. asymptotic guarantees, required assumptions, negative controls, and JCGM 101/106 rules.
+- [**Metrics & Anti-Leakage Contracts**](metrics-and-contracts.md) — Diagnostic metrics and runtime guards for unit isolation, causal timestamps, guarded labels, and RNG streams.
+- [**API Reference**](api-reference.md) — Full listing of public classes, dataclasses, functions, parameters, return types, and exceptions.
