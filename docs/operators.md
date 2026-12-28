@@ -193,13 +193,13 @@ Autonomous predictors need both an anytime-valid distribution-shift alarm and a 
 - **`BettingCUSUM`**: Maintains non-negative conformal e-process states across one or more betting exponents `kappa` (`float | Sequence[float]`):
   - `mode="mixture"` (default): $M_{t,k} = (R_{t-1,k} + \pi_t) e_{t,k} + \frac{1}{t+1}$ with $\pi_t = \frac{1}{t(t+1)}$ and $e_{t,k} = (1 - \lambda) + \lambda \kappa_k \max(p_t, p_{\mathrm{floor}})^{\kappa_k - 1}$. Averaging $M_t = \frac{1}{K}\sum_k M_{t,k}$ preserves Ville's inequality $\mathbb{P}_{H_0}(\exists t : M_t \ge 1/\alpha) \le \alpha$.
   - `mode="page_cusum"`: $M_{t,k} = \max(1, M_{t-1,k}) e_{t,k}$ for sequential change-point ARL $\ge 1/\alpha$ control.
-  - Supports JSON checkpointing via `state_dict()` and `load_state_dict()`.
+  - Supports vectorized batch updates via `update_batch(p_values)` and JSON checkpointing via `state_dict()` and `load_state_dict()`.
 - **`GuardBandDeferral`**: Evaluates intervals $[L, U]$ against tolerance limits $[T_L, T_U]$ per JCGM 101/106:
   - `accept` if $L \ge T_L + w_{\mathrm{guard}}$ and $U \le T_U - w_{\mathrm{guard}}$ (and `TUR >= min_tur` when `min_tur` is set).
   - `reject` if $U < T_L$ or $L > T_U$ (subject to `min_tur`).
   - `defer` if the interval enters a guard band, straddles $T_L$ or $T_U$, or fails `min_tur`.
   - `decide_batch(lowers, uppers, u_ai=...)` vectorizes evaluation across 1D arrays; `decide_from_samples` uses `ddof=1` with zero $1/\sqrt{T}$ shrinkage; `welch_satterthwaite_df(u_components, nu_components)` computes effective GUM degrees of freedom.
-- **`ConformalCascadeGate`**: Combines `BettingCUSUM`, optional residual violation streaks (`confirm_windows`), backup out-of-scope check (`tau_oos`), and `GuardBandDeferral` to route every step to `"fast"`, `"backup"`, or `"slow"`.
+- **`ConformalCascadeGate`**: Combines `BettingCUSUM`, optional residual violation streaks (`confirm_windows`), backup out-of-scope check (`tau_oos`), and `GuardBandDeferral` to route every step to `"fast"`, `"backup"`, or `"slow"`. All inputs are validated before updating streak or `BettingCUSUM` state.
 
 ### Example
 

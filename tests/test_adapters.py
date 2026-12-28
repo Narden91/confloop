@@ -383,3 +383,133 @@ def test_torch_adapter_ensemble_and_mondrian_device_dtype(monkeypatch: pytest.Mo
 
     with pytest.raises(LeakageError):
         torch_mondrian_intervals(cal, 1, GuardedLabels(preds[:4]), spreads[:4])
+
+
+def test_adapters_lazy_getattr_and_star_import() -> None:
+    script = """
+import sys
+import confloop.adapters as adapters
+
+# Accessing submodule lazily via __getattr__ works without importing optional heavy deps
+mod = adapters.torch
+assert hasattr(mod, "torch_ensemble_guard")
+for heavy in ("ribs", "botorch", "gpytorch", "sklearn", "torch", "pandas"):
+    assert heavy not in sys.modules, f"{heavy} unexpectedly imported"
+
+try:
+    _ = adapters.nonexistent_adapter
+except AttributeError:
+    pass
+else:
+    raise AssertionError("Expected AttributeError for unknown attribute")
+
+ns = {}
+exec("from confloop.adapters import *", ns)
+assert set(adapters.__all__).issubset(ns.keys())
+print("LAZY_GETATTR_OK")
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=30)
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "LAZY_GETATTR_OK" in proc.stdout
+
+
+def test_sklearn_adapter_group_split_and_spread_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "sklearn", types.ModuleType("sklearn"))
+    from confloop.adapters.sklearn import ConformalSklearnRegressor
+
+    class _TrackingEst:
+        def __init__(self) -> None:
+            self.seen_train_groups: set[int] = set()
+
+        def fit(self, X: np.ndarray, y: np.ndarray) -> _TrackingEst:
+            self.seen_train_groups = {int(v) for v in X[:, 1]}
+            return self
+
+        def predict(self, X: np.ndarray) -> np.ndarray:
+            return X[:, 0]
+
+    # 20 distinct unit groups, each repeated 10 times (200 rows total)
+    rng = np.random.default_rng(55)
+    group_ids = np.repeat(np.arange(20), 10)
+    X = np.column_stack([rng.normal(size=200), group_ids.astype(np.float64)])
+    y = X[:, 0] + 0.1 * rng.normal(size=200)
+
+    est = _TrackingEst()
+    cal = MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20)
+    reg = ConformalSklearnRegressor(est, calibrator=cal)
+    reg.fit(X, y, unit_ids=[int(g) for g in group_ids], allow_duplicate_units=True, rng=7)
+
+    cal_units = cal.fitted_unit_ids_[1]
+    assert len(cal_units) > 0
+    assert est.seen_train_groups.isdisjoint(cal_units)
+
+    # Fewer than 2 distinct unit groups cannot be split without leakage
+    with pytest.raises(ValueError, match="distinct unit_ids"):
+        ConformalSklearnRegressor(_TrackingEst(), calibrator=MondrianHorizonCalibrator(min_stratum_size=1)).fit(
+            X[:10], y[:10], unit_ids=["same"] * 10, allow_duplicate_units=True
+        )
+
+    # fit_spread_estimator validation
+    with pytest.raises(ValueError, match="spread_estimator"):
+        ConformalSklearnRegressor(_TrackingEst()).fit(X[:20], y[:20], fit_spread_estimator=True)
+    with pytest.raises(ValueError, match="fit_estimator"):
+        ConformalSklearnRegressor(_TrackingEst(), spread_estimator=_TrackingEst()).fit(
+            X[:20], y[:20], fit_estimator=False, fit_spread_estimator=True
+        )
+
+
+def test_torch_adapter_bfloat16_and_2d_vectorized_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeBF16Tensor:
+        def __init__(self, arr: np.ndarray, *, device: str = "cpu", dtype: str = "torch.bfloat16") -> None:
+            self._arr = np.asarray(arr, dtype=np.float32)
+            self.device = device
+            self.dtype = dtype
+            self.float_called = False
+
+        def detach(self) -> _FakeBF16Tensor:
+            return self
+
+        def cpu(self) -> _FakeBF16Tensor:
+            return self
+
+        def float(self) -> _FakeBF16Tensor:
+            out = _FakeBF16Tensor(self._arr, device=self.device, dtype="torch.float32")
+            out.float_called = True
+            return out
+
+        def numpy(self) -> np.ndarray:
+            if "bfloat16" in str(self.dtype):
+                raise TypeError("Got unsupported ScalarType BFloat16")
+            return self._arr
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.as_tensor = lambda data, *, dtype=None, device=None: _FakeBF16Tensor(  # type: ignore[attr-defined]
+        np.asarray(data),
+        device=device if device is not None else "cpu",
+        dtype=dtype if dtype is not None else "torch.float64",
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    from confloop.adapters.torch import torch_ensemble_guard, torch_mondrian_intervals
+
+    rng = np.random.default_rng(101)
+    ens = rng.normal(loc=5.0, scale=0.6, size=(12, 25)).astype(np.float32)
+    guard = GuardBandDeferral(0.0, 10.0, u_ref=0.15, propagate_u_ref=True, min_tur=2.0, w_guard=0.2)
+
+    for q_val in (1.5, float("inf")):
+        vec_decs = torch_ensemble_guard(guard, _FakeBF16Tensor(ens), q_cal=q_val)
+        assert isinstance(vec_decs, list)
+        ref_decs = [guard.decide_from_samples(ens[:, j].astype(np.float64), q_cal=q_val) for j in range(ens.shape[1])]
+        assert [d.decision for d in vec_decs] == [d.decision for d in ref_decs]
+        np.testing.assert_allclose([d.lower for d in vec_decs], [d.lower for d in ref_decs])
+        np.testing.assert_allclose([d.upper for d in vec_decs], [d.upper for d in ref_decs])
+        np.testing.assert_allclose([d.tur for d in vec_decs], [d.tur for d in ref_decs])
+
+    # bfloat16 preserved through torch_mondrian_intervals
+    cal = MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20)
+    p = rng.normal(size=100)
+    s = rng.uniform(0.3, 1.0, size=100)
+    cal.fit_horizon(1, p, p + 0.1 * rng.normal(size=100), s)
+    lo_t, hi_t = torch_mondrian_intervals(cal, 1, _FakeBF16Tensor(p[:5]), _FakeBF16Tensor(s[:5]))
+    assert lo_t.dtype == "torch.bfloat16"
+    assert hi_t.dtype == "torch.bfloat16"

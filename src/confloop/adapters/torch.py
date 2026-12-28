@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import importlib
+import math
 from collections.abc import Hashable, Sequence
 from typing import Any
 
@@ -10,18 +10,9 @@ import numpy as np
 from numpy.typing import NDArray
 
 from confloop._contracts import as_finite_1d, as_finite_float, reject_guarded
+from confloop.adapters._utils import _require_optional
 from confloop.cascade import GuardBandDeferral, GuardDecision
 from confloop.mondrian import MondrianHorizonCalibrator
-
-
-def _require_optional(pkg: str, extra: str) -> Any:
-    try:
-        return importlib.import_module(pkg)
-    except ImportError as exc:
-        raise ImportError(
-            f"Optional dependency {pkg!r} is required for this adapter. "
-            f'Install it with: pip install "confloop[{extra}]"'
-        ) from exc
 
 
 def _detach_to_numpy(value: Any) -> tuple[NDArray[np.float64], Any | None, Any | None]:
@@ -29,7 +20,12 @@ def _detach_to_numpy(value: Any) -> tuple[NDArray[np.float64], Any | None, Any |
     dtype = getattr(value, "dtype", None)
     cur = value.detach() if hasattr(value, "detach") else value
     cur = cur.cpu() if hasattr(cur, "cpu") else cur
-    arr = cur.numpy() if hasattr(cur, "numpy") else cur
+    if hasattr(cur, "numpy"):
+        if dtype is not None and "bfloat16" in str(dtype).lower() and hasattr(cur, "float"):
+            cur = cur.float()
+        arr = cur.numpy()
+    else:
+        arr = cur
     return np.asarray(arr, dtype=np.float64), device, dtype
 
 
@@ -59,22 +55,42 @@ def torch_ensemble_guard(
         n_members, n_items = arr.shape
         if n_members < 2 or n_items < 1:
             raise ValueError(f"2D ensemble_preds must have shape (T>=2, n>=1); got {arr.shape}.")
-        means_list: list[float | None]
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("ensemble_preds must contain only finite values.")
+        q_f = as_finite_float(q_cal, "q_cal", allow_inf=True, non_negative=True)
+        mids: NDArray[np.float64]
         if mean_pred is None:
-            means_list = [None] * n_items
+            mids = np.mean(arr, axis=0, dtype=np.float64)
         else:
             mp_np, _, _ = _detach_to_numpy(mean_pred)
             if mp_np.ndim == 0:
-                scalar_mp = as_finite_float(float(mp_np), "mean_pred")
-                means_list = [scalar_mp] * n_items
+                mids = np.full(n_items, as_finite_float(float(mp_np), "mean_pred"), dtype=np.float64)
             else:
-                mp_1d = as_finite_1d(mp_np, "mean_pred")
-                if mp_1d.size != n_items:
-                    raise ValueError(f"mean_pred length ({mp_1d.size}) must match batch columns ({n_items}).")
-                means_list = [float(v) for v in mp_1d]
+                mids = as_finite_1d(mp_np, "mean_pred")
+                if mids.size != n_items:
+                    raise ValueError(f"mean_pred length ({mids.size}) must match batch columns ({n_items}).")
+        stds = np.std(arr, axis=0, ddof=1, dtype=np.float64)
+        if math.isinf(q_f):
+            lo_arr = np.full(n_items, -math.inf, dtype=np.float64)
+            hi_arr = np.full(n_items, math.inf, dtype=np.float64)
+        else:
+            hw = q_f * stds
+            lo_arr = mids - hw
+            hi_arr = mids + hw
+        batch = guard.decide_batch(lo_arr, hi_arr, u_ai=stds)
+        u_ref = guard.u_ref
         return [
-            guard.decide_from_samples(arr[:, col], q_cal, mean_pred=means_list[col])
-            for col in range(n_items)
+            GuardDecision(dec, lo, hi, u_ai_v, u_ref, tur, s_lo, s_hi)
+            for dec, lo, hi, u_ai_v, tur, s_lo, s_hi in zip(
+                batch["decisions"].tolist(),
+                batch["lower"].tolist(),
+                batch["upper"].tolist(),
+                stds.tolist(),
+                batch["tur"].tolist(),
+                batch["straddles_low"].tolist(),
+                batch["straddles_high"].tolist(),
+                strict=True,
+            )
         ]
 
     raise ValueError(f"ensemble_preds must be 1D (T,) or 2D (T, n); got shape {arr.shape}.")

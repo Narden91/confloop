@@ -182,7 +182,7 @@ Computes the exact weighted split-conformal quantile for 1D weights `(n,)` or ba
 
 ### `BettingCUSUM`
 - `__init__(alpha: float = 0.05, *, kappa: float | Sequence[float] = 0.5, bet_fraction: float = 1.0, p_floor: float = 1e-4, mode: Literal["mixture", "page_cusum"] = "mixture")`
-- `reset() -> None`, `update(p_value: float) -> bool`
+- `reset() -> None`, `update(p_value: float) -> bool`, `update_batch(p_values: ArrayLike) -> NDArray[np.bool_]`
 - `state_dict() -> dict[str, Any]`, `load_state_dict(state: Mapping[str, Any]) -> None`
 - Properties: `kappas`, `kappa`, `wealth`, `threshold`, `alarm`, `steps`.
 
@@ -228,7 +228,7 @@ Submodules never import optional libraries until an adapter method/function is c
 
 ## Exceptions
 
-- `ValueError`: Invalid probability ranges, shape mismatches, non-finite inputs, duplicate/overlapping `unit_ids`, non-monotonic timestamps, unknown schema versions, or unstepped/ambiguous online origins.
+- `ValueError`: Invalid probability ranges, shape mismatches, non-finite inputs, duplicate/overlapping `unit_ids`, non-monotonic timestamps, malformed or unknown `MondrianTable` schemas, partial FCR arguments, or unstepped/ambiguous online origins.
 - `TypeError`: Passing `str`/`bytes` for `unit_ids`, `kappa`, or `prediction_set`, non-integer discovery indices, or non-JSON-primitive unit IDs with `include_unit_ids=True`.
 - `RuntimeError`: Calling prediction/tracking methods before `fit_scale()`/`calibrate()` or `fit_uncertainty_scales()`.
 - `LeakageError(RuntimeError)`: Passing `GuardedLabels` into any non-metric operator, overlapping `fit_timestamps` with `cal_timestamps`, or applying unresolved future feedback (`origin_timestamp + horizon > current_timestamp`).

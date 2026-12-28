@@ -155,14 +155,18 @@ def fdp_fcr(
         idx = np.asarray(raw_sel, dtype=np.intp)
         if np.any((idx < 0) | (idx >= n_pool)):
             raise ValueError(f"selected indices must lie in [0, {n_pool}).")
+        if np.unique(idx).size != idx.size:
+            raise ValueError("selected integer indices must be unique.")
     else:
         raise TypeError("selected must be a boolean mask or integer index array.")
 
     n_sel = int(idx.size)
     fdp = 0.0 if n_sel == 0 else float(np.mean(~good[idx]))
 
-    if lower is None or upper is None or y_true is None:
+    if lower is None and upper is None and y_true is None:
         fcr = math.nan
+    elif lower is None or upper is None or y_true is None:
+        raise ValueError("lower, upper, and y_true must all be provided or all omitted.")
     else:
         lo = np.asarray(unwrap_diagnostic_array(lower, dtype=np.float64))
         hi = np.asarray(unwrap_diagnostic_array(upper, dtype=np.float64))
@@ -202,6 +206,8 @@ def worst_group_coverage(
     if raw_grp.dtype == object:
         acc: dict[Any, list[int]] = {}
         for g_val, c_val in zip(raw_grp.tolist(), ind.tolist(), strict=True):
+            if isinstance(g_val, (float, np.floating)) and not math.isfinite(float(g_val)):
+                raise ValueError("groups must contain only finite values.")
             entry = acc.get(g_val)
             if entry is None:
                 acc[g_val] = [int(c_val), 1]
@@ -260,14 +266,15 @@ def aurc(
     sorted_r = r[order].astype(np.float64, copy=True)
 
     n = sorted_r.size
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and sorted_key[j] == sorted_key[i]:
-            j += 1
-        if j - i > 1:
-            sorted_r[i:j] = float(np.mean(sorted_r[i:j]))
-        i = j
+    if n > 1:
+        changes = np.flatnonzero(sorted_key[1:] != sorted_key[:-1]) + 1
+        if changes.size < n - 1:
+            starts = np.concatenate((np.array([0], dtype=np.intp), changes))
+            ends = np.concatenate((changes, np.array([n], dtype=np.intp)))
+            lengths = ends - starts
+            if np.any(lengths > 1):
+                group_means = np.add.reduceat(sorted_r, starts) / lengths
+                sorted_r = np.repeat(group_means, lengths)
 
     cum_risk = np.cumsum(sorted_r) / np.arange(1, n + 1, dtype=np.float64)
     return float(np.mean(cum_risk))
@@ -302,19 +309,27 @@ def moving_block_bootstrap_ci(
 
     n_starts = n if is_circular else n - b_len + 1
     n_blocks = math.ceil(n / b_len)
-    offsets = np.arange(b_len, dtype=np.intp)
-    boot_means = np.empty(n_boot_i, dtype=np.float64)
+    rem = n - (n_blocks - 1) * b_len
 
-    chunk = max(1, min(n_boot_i, 2_000_000 // (n_blocks * b_len)))
+    ext = np.concatenate((arr, arr[: b_len - 1])) if (is_circular and b_len > 1) else arr
+    cs = np.empty(ext.size + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(ext, out=cs[1:])
+    full_block_sums = cs[b_len : b_len + n_starts] - cs[:n_starts]
+    tail_block_sums = cs[rem : rem + n_starts] - cs[:n_starts] if rem < b_len else full_block_sums
+
+    boot_means = np.empty(n_boot_i, dtype=np.float64)
+    inv_n = 1.0 / float(n)
+    chunk = max(1, min(n_boot_i, 250_000 // max(1, n_blocks)))
     done = 0
     while done < n_boot_i:
         take = min(chunk, n_boot_i - done)
         starts = gen.integers(0, n_starts, size=(take, n_blocks))
-        raw_idx = starts[..., None] + offsets
-        if is_circular:
-            raw_idx = raw_idx % n
-        idx = raw_idx.reshape(take, n_blocks * b_len)[:, :n]
-        boot_means[done : done + take] = arr[idx].mean(axis=1)
+        if rem == b_len:
+            boot_sums = full_block_sums[starts].sum(axis=1)
+        else:
+            boot_sums = full_block_sums[starts[:, :-1]].sum(axis=1) + tail_block_sums[starts[:, -1]]
+        boot_means[done : done + take] = boot_sums * inv_n
         done += take
 
     lo = float(np.quantile(boot_means, alpha_f / 2.0))

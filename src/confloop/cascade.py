@@ -57,6 +57,19 @@ class BettingCUSUM:
         self._wealths: list[float] = [1.0] * n_k
         self._wealth = 1.0
         self._steps = 0
+        self._refresh_bet_params()
+
+    def _refresh_bet_params(self) -> None:
+        self._one_minus_bet = 1.0 - self.bet_fraction
+        self._bet_kappas = tuple(self.bet_fraction * k for k in self._kappas)
+        self._exponents = tuple(k - 1.0 for k in self._kappas)
+        self._bk_arr: NDArray[np.float64] = np.asarray(self._bet_kappas, dtype=np.float64)
+        self._exp_arr: NDArray[np.float64] = np.asarray(self._exponents, dtype=np.float64)
+        self._single_kappa = len(self._kappas) == 1
+        self._bk0 = self._bet_kappas[0]
+        self._exp0 = self._exponents[0]
+        self._inv_n_k = 1.0 / len(self._kappas)
+        self._is_mixture = self.mode == "mixture"
 
     def reset(self) -> None:
         """Reset e-process state to M_0 = 1 across all mixture components."""
@@ -69,23 +82,129 @@ class BettingCUSUM:
 
     def update(self, p_value: float) -> bool:
         """Ingest one conformal p-value in [0, 1] and return whether wealth >= 1/alpha."""
-        p = validate_probability(p_value, "p_value", open_low=False, open_high=False)
-        self._steps += 1
-        p_eff = max(p, self.p_floor)
-        if self.mode == "mixture":
-            pi_t = 1.0 / (self._steps * (self._steps + 1))
-            budget_t = 1.0 / (self._steps + 1)
-            for idx, k in enumerate(self._kappas):
-                e_t = (1.0 - self.bet_fraction) + self.bet_fraction * k * (p_eff ** (k - 1.0))
-                self._reserves[idx] = (self._reserves[idx] + pi_t) * e_t
-                self._budgets[idx] = budget_t
-                self._wealths[idx] = self._reserves[idx] + budget_t
+        if type(p_value) is float and 0.0 <= p_value <= 1.0:
+            p = p_value
         else:
-            for idx, k in enumerate(self._kappas):
-                e_t = (1.0 - self.bet_fraction) + self.bet_fraction * k * (p_eff ** (k - 1.0))
-                self._wealths[idx] = max(1.0, self._wealths[idx]) * e_t
-        self._wealth = math.fsum(self._wealths) / len(self._wealths)
-        return self.alarm
+            p = validate_probability(p_value, "p_value", open_low=False, open_high=False)
+        steps = self._steps + 1
+        self._steps = steps
+        p_eff = p if p > self.p_floor else self.p_floor
+        if self._single_kappa:
+            e_t = self._one_minus_bet + self._bk0 * math.pow(p_eff, self._exp0)
+            if self._is_mixture:
+                pi_t = 1.0 / (steps * (steps + 1))
+                budget_t = 1.0 / (steps + 1)
+                r0 = (self._reserves[0] + pi_t) * e_t
+                w0 = r0 + budget_t
+                self._reserves[0] = r0
+                self._budgets[0] = budget_t
+                self._wealths[0] = w0
+                self._wealth = w0
+                return w0 >= self._threshold
+            w_prev = self._wealths[0]
+            w0 = (w_prev if w_prev > 1.0 else 1.0) * e_t
+            self._wealths[0] = w0
+            self._wealth = w0
+            return w0 >= self._threshold
+
+        one_minus_bet = self._one_minus_bet
+        bet_kappas = self._bet_kappas
+        exponents = self._exponents
+        wealths = self._wealths
+        if self._is_mixture:
+            pi_t = 1.0 / (steps * (steps + 1))
+            budget_t = 1.0 / (steps + 1)
+            reserves = self._reserves
+            budgets = self._budgets
+            for idx in range(len(bet_kappas)):
+                e_t = one_minus_bet + bet_kappas[idx] * math.pow(p_eff, exponents[idx])
+                r_i = (reserves[idx] + pi_t) * e_t
+                reserves[idx] = r_i
+                budgets[idx] = budget_t
+                wealths[idx] = r_i + budget_t
+        else:
+            for idx in range(len(bet_kappas)):
+                e_t = one_minus_bet + bet_kappas[idx] * math.pow(p_eff, exponents[idx])
+                w_prev = wealths[idx]
+                wealths[idx] = (w_prev if w_prev > 1.0 else 1.0) * e_t
+        wealth = math.fsum(wealths) * self._inv_n_k
+        self._wealth = wealth
+        return wealth >= self._threshold
+
+    def update_batch(self, p_values: ArrayLike) -> NDArray[np.bool_]:
+        """Ingest a 1D batch of conformal p-values and return boolean alarm flags per step."""
+        reject_guarded(p_values, context="BettingCUSUM.update_batch")
+        p_arr = as_finite_1d(p_values, "p_values", allow_empty=True)
+        if p_arr.size == 0:
+            return np.empty((0,), dtype=np.bool_)
+        if np.any((p_arr < 0.0) | (p_arr > 1.0)):
+            raise ValueError("p_values must lie in [0, 1].")
+
+        p_eff = np.maximum(p_arr, self.p_floor)
+        n = p_eff.size
+        alarms = [False] * n
+        threshold = self._threshold
+        steps = self._steps
+
+        if self._single_kappa:
+            e_list: list[float] = (self._one_minus_bet + self._bk0 * np.power(p_eff, self._exp0)).tolist()
+            if self._is_mixture:
+                r0 = self._reserves[0]
+                b0 = self._budgets[0]
+                w0 = self._wealths[0]
+                for i, e_t in enumerate(e_list):
+                    steps += 1
+                    pi_t = 1.0 / (steps * (steps + 1))
+                    b0 = 1.0 / (steps + 1)
+                    r0 = (r0 + pi_t) * e_t
+                    w0 = r0 + b0
+                    alarms[i] = w0 >= threshold
+                self._reserves[0] = r0
+                self._budgets[0] = b0
+                self._wealths[0] = w0
+                self._wealth = w0
+            else:
+                w0 = self._wealths[0]
+                for i, e_t in enumerate(e_list):
+                    steps += 1
+                    w0 = (w0 if w0 > 1.0 else 1.0) * e_t
+                    alarms[i] = w0 >= threshold
+                self._wealths[0] = w0
+                self._wealth = w0
+            self._steps = steps
+            return np.asarray(alarms, dtype=np.bool_)
+
+        e_rows: list[list[float]] = (
+            self._one_minus_bet + self._bk_arr * np.power(p_eff[:, None], self._exp_arr)
+        ).tolist()
+        n_k = len(self._kappas)
+        inv_n_k = self._inv_n_k
+        wealths = self._wealths
+        if self._is_mixture:
+            reserves = self._reserves
+            budgets = self._budgets
+            for i, e_row in enumerate(e_rows):
+                steps += 1
+                pi_t = 1.0 / (steps * (steps + 1))
+                b_t = 1.0 / (steps + 1)
+                for idx in range(n_k):
+                    r_i = (reserves[idx] + pi_t) * e_row[idx]
+                    reserves[idx] = r_i
+                    budgets[idx] = b_t
+                    wealths[idx] = r_i + b_t
+                w_avg = math.fsum(wealths) * inv_n_k
+                alarms[i] = w_avg >= threshold
+        else:
+            for i, e_row in enumerate(e_rows):
+                steps += 1
+                for idx in range(n_k):
+                    w_prev = wealths[idx]
+                    wealths[idx] = (w_prev if w_prev > 1.0 else 1.0) * e_row[idx]
+                w_avg = math.fsum(wealths) * inv_n_k
+                alarms[i] = w_avg >= threshold
+        self._steps = steps
+        self._wealth = math.fsum(wealths) * inv_n_k
+        return np.asarray(alarms, dtype=np.bool_)
 
     def state_dict(self) -> dict[str, Any]:
         """Serialize BettingCUSUM hyperparameters and e-process state to JSON-safe primitives."""
@@ -151,6 +270,7 @@ class BettingCUSUM:
         self._budgets = parsed["budgets"]
         self._wealths = parsed["wealths"]
         self._wealth = math.fsum(self._wealths) / n_k
+        self._refresh_bet_params()
 
     @property
     def kappas(self) -> tuple[float, ...]:
@@ -430,26 +550,31 @@ class ConformalCascadeGate:
         if p_value is None and residual is None and interval is None:
             raise ValueError("At least one of p_value, (residual, threshold), or interval must be provided.")
         p_val = validate_probability(p_value, "p_value", open_low=False, open_high=False) if p_value is not None else None
+        res_exceeded: bool | None = None
         if residual is not None and threshold is not None:
             res_f = as_finite_float(residual, "residual", non_negative=True)
             thr_f = as_finite_float(threshold, "threshold", non_negative=True)
-            self.violation_streak = self.violation_streak + 1 if res_f > thr_f else 0
-        streak_alarm = self.violation_streak >= self.confirm_windows
+            res_exceeded = res_f > thr_f
         b_unc = (
             as_finite_float(backup_uncertainty, "backup_uncertainty", non_negative=True)
             if backup_uncertainty is not None
             else None
         )
-        if self.cusum is not None and p_val is not None:
-            self.cusum.update(p_val)
-        cusum_wealth = self.cusum.wealth if self.cusum is not None else 1.0
-        cusum_alarm = self.cusum.alarm if self.cusum is not None else False
         guard_decision, tur = None, None
         if self.guard_band is not None and interval is not None:
             if len(interval) != 2:
                 raise ValueError("interval must be a (lower, upper) 2-tuple.")
             gd = self.guard_band.decide(interval[0], interval[1], u_ai=u_ai)
             guard_decision, tur = gd.decision, gd.tur
+
+        # Commit stateful updates only after all inputs pass validation.
+        if res_exceeded is not None:
+            self.violation_streak = self.violation_streak + 1 if res_exceeded else 0
+        streak_alarm = self.violation_streak >= self.confirm_windows
+        if self.cusum is not None and p_val is not None:
+            self.cusum.update(p_val)
+        cusum_wealth = self.cusum.wealth if self.cusum is not None else 1.0
+        cusum_alarm = self.cusum.alarm if self.cusum is not None else False
         if guard_decision == "defer":
             return CascadeDecision("slow", "guard_band_defer", cusum_wealth, cusum_alarm, guard_decision, tur)
         if cusum_alarm or streak_alarm:

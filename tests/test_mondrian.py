@@ -451,3 +451,73 @@ def test_mondrian_duplicate_overlapping_guarded_and_readonly_inputs() -> None:
     )
     assert lo.shape == (2,)
     assert hi.shape == (2,)
+
+
+def test_mondrian_table_from_dict_rejects_malformed_schema() -> None:
+    rng = np.random.default_rng(12)
+    pred = rng.normal(size=120)
+    spread = np.ones(120)
+    y = pred + 0.3 * rng.normal(size=120)
+    cal = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
+    base = cal.fit_horizon(1, pred, y, spread, signed_residuals=True).to_dict()
+
+    for key, bad_val in (
+        ("horizon", 0),
+        ("alpha", 1.5),
+        ("num_strata", 0),
+        ("bin_edges", [0.0]),
+        ("bin_edges", [1.0, -1.0]),
+        ("scales", [1.0, 2.0]),
+        ("scales", [-0.1, 1.0, 1.0]),
+        ("stratum_counts", [40, 40]),
+        ("spread_floor", 0.0),
+        ("scales_lower", [1.0]),
+        ("scales_upper", [1.0, 2.0]),
+    ):
+        bad = dict(base)
+        bad[key] = bad_val
+        with pytest.raises(ValueError, match=key):
+            MondrianTable.from_dict(bad)
+
+
+@pytest.mark.parametrize("use_pac", [False, True])
+@pytest.mark.parametrize("signed_residuals", [False, True])
+def test_mondrian_single_sort_scales_match_direct_quantiles(
+    use_pac: bool,
+    signed_residuals: bool,
+) -> None:
+    rng = np.random.default_rng(4242)
+    n_cal = 240
+    pred = rng.normal(size=n_cal)
+    spread = rng.uniform(0.2, 1.0, size=n_cal)
+    y = pred + (rng.exponential(scale=1.0, size=n_cal) - 0.5) * spread
+
+    alpha, delta = 0.10, (0.10 if use_pac else None)
+    cal = MondrianHorizonCalibrator(n_strata=3, alpha=alpha, delta=delta, min_stratum_size=40)
+    tbl = cal.fit_horizon(1, pred, y, spread, use_pac=use_pac, signed_residuals=signed_residuals)
+    assert tbl.cal_scores is not None
+
+    if signed_residuals:
+        assert tbl.scales_lower is not None
+        assert tbl.scales_upper is not None
+        alpha_tail = 0.5 * alpha
+        dg_tail = 0.5 * (0.10 / len(tbl.cal_scores))
+        for g_idx, sg in enumerate(tbl.cal_scores):
+            if use_pac:
+                ref_hi = pac_beta_binomial_quantile(sg, alpha_tail, dg_tail)
+                ref_lo = pac_beta_binomial_quantile(-sg, alpha_tail, dg_tail)
+            else:
+                k = math.ceil((sg.size + 1) * (1.0 - alpha_tail))
+                ref_hi = math.inf if k > sg.size else float(np.sort(sg)[k - 1])
+                ref_lo = math.inf if k > sg.size else float(np.sort(-sg)[k - 1])
+            assert tbl.scales_upper[g_idx] == ref_hi
+            assert tbl.scales_lower[g_idx] == ref_lo
+    else:
+        dg = 0.10 / len(tbl.cal_scores)
+        for g_idx, sg in enumerate(tbl.cal_scores):
+            if use_pac:
+                ref = pac_beta_binomial_quantile(sg, alpha, dg)
+            else:
+                k = math.ceil((sg.size + 1) * (1.0 - alpha))
+                ref = math.inf if k > sg.size else float(np.sort(sg)[k - 1])
+            assert tbl.scales[g_idx] == ref

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 from collections.abc import Hashable, Sequence
 from typing import Any, Protocol
 
@@ -17,18 +16,9 @@ from confloop._contracts import (
     reject_guarded,
     validate_probability,
 )
+from confloop.adapters._utils import _require_optional
 from confloop.cascade import GuardBandDeferral
 from confloop.mondrian import MondrianHorizonCalibrator
-
-
-def _require_optional(pkg: str, extra: str) -> Any:
-    try:
-        return importlib.import_module(pkg)
-    except ImportError as exc:
-        raise ImportError(
-            f"Optional dependency {pkg!r} is required for this adapter. "
-            f'Install it with: pip install "confloop[{extra}]"'
-        ) from exc
 
 
 class _SklearnRegressorProtocol(Protocol):
@@ -122,6 +112,10 @@ class ConformalSklearnRegressor:
         )
         if (X_cal is None) != (y_cal is None):
             raise ValueError("X_cal and y_cal must both be provided or both omitted.")
+        if fit_spread_estimator and self.spread_estimator is None:
+            raise ValueError("fit_spread_estimator=True requires spread_estimator to be provided.")
+        if fit_spread_estimator and not fit_estimator:
+            raise ValueError("fit_spread_estimator=True requires fit_estimator=True.")
 
         X_arr = np.asarray(X)
         y_arr = as_finite_1d(y, "y")
@@ -161,11 +155,7 @@ class ConformalSklearnRegressor:
             n = y_arr.size
             if n < 2:
                 raise ValueError("Need at least 2 samples to split train and calibration sets.")
-            n_cal = min(max(1, round(cal_frac * n)), n - 1)
-            perm = make_rng(rng).permutation(n)
-            cal_idx, tr_idx = perm[:n_cal], perm[n_cal:]
-            X_tr, y_tr = X_arr[tr_idx], y_arr[tr_idx]
-            X_c, y_c = X_arr[cal_idx], y_arr[cal_idx]
+            all_ids: tuple[Hashable, ...] | None = None
             if unit_ids is not None:
                 all_ids, _ = check_disjoint_units(
                     unit_ids,
@@ -174,9 +164,28 @@ class ConformalSklearnRegressor:
                 )
                 if len(all_ids) != n:
                     raise ValueError(f"unit_ids length ({len(all_ids)}) != y length ({n}).")
-                c_uids = [all_ids[int(i)] for i in cal_idx]
+            if all_ids is not None and allow_duplicate_units:
+                # Split by unique unit groups so duplicate unit IDs never cross train/cal.
+                group_indices: dict[Hashable, list[int]] = {}
+                for row_i, uid in enumerate(all_ids):
+                    group_indices.setdefault(uid, []).append(row_i)
+                groups = list(group_indices.values())
+                n_groups = len(groups)
+                if n_groups < 2:
+                    raise ValueError(
+                        "Need at least 2 distinct unit_ids to split train and calibration sets without leakage."
+                    )
+                n_cal_groups = min(max(1, round(cal_frac * n_groups)), n_groups - 1)
+                perm = make_rng(rng).permutation(n_groups)
+                cal_idx = np.asarray([i for g in perm[:n_cal_groups] for i in groups[int(g)]], dtype=np.intp)
+                tr_idx = np.asarray([i for g in perm[n_cal_groups:] for i in groups[int(g)]], dtype=np.intp)
             else:
-                c_uids = None
+                n_cal = min(max(1, round(cal_frac * n)), n - 1)
+                perm = make_rng(rng).permutation(n)
+                cal_idx, tr_idx = perm[:n_cal], perm[n_cal:]
+            X_tr, y_tr = X_arr[tr_idx], y_arr[tr_idx]
+            X_c, y_c = X_arr[cal_idx], y_arr[cal_idx]
+            c_uids = [all_ids[int(i)] for i in cal_idx] if all_ids is not None else None
 
         if fit_estimator:
             self.estimator.fit(X_tr, y_tr)

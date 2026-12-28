@@ -182,3 +182,58 @@ def test_beta_binomial_and_pinball_edges() -> None:
         pinball_loss(y_g, pred, tau=1.0)
     with pytest.raises(ValueError, match="matching shapes"):
         pinball_loss(np.array([1.0, 2.0]), np.array([1.0]), tau=0.5)
+
+
+@pytest.mark.parametrize("circular", [False, True])
+@pytest.mark.parametrize(("n", "block_len"), [(48, 12), (53, 12), (25, 1), (25, 25)])
+def test_moving_block_bootstrap_prefix_sum_matches_explicit_gather(
+    circular: bool,
+    n: int,
+    block_len: int,
+) -> None:
+    rng_data = np.random.default_rng(77)
+    arr = rng_data.normal(loc=1.5, scale=0.8, size=n)
+
+    mean_fast, lo_fast, hi_fast = moving_block_bootstrap_ci(
+        arr, block_len=block_len, n_boot=300, rng=999, alpha=0.05, circular=circular
+    )
+
+    gen = np.random.default_rng(999)
+    n_starts = n if circular else n - block_len + 1
+    n_blocks = math.ceil(n / block_len)
+    offsets = np.arange(block_len, dtype=np.intp)
+    starts = gen.integers(0, n_starts, size=(300, n_blocks))
+    raw_idx = starts[..., None] + offsets
+    if circular:
+        raw_idx = raw_idx % n
+    idx = raw_idx.reshape(300, n_blocks * block_len)[:, :n]
+    ref_means = arr[idx].mean(axis=1)
+    lo_ref = float(np.quantile(ref_means, 0.025))
+    hi_ref = float(np.quantile(ref_means, 0.975))
+
+    assert mean_fast == pytest.approx(float(np.mean(arr)), abs=1e-12)
+    assert lo_fast == pytest.approx(lo_ref, abs=1e-12)
+    assert hi_fast == pytest.approx(hi_ref, abs=1e-12)
+
+
+def test_fdp_fcr_and_worst_group_validation() -> None:
+    good = np.array([True, False, True, False])
+    lo = np.zeros(4)
+    hi = np.ones(4)
+    y = np.full(4, 0.5)
+
+    with pytest.raises(ValueError, match="unique"):
+        fdp_fcr(np.array([1, 1]), good)
+    with pytest.raises(ValueError, match="all be provided"):
+        fdp_fcr(np.array([0, 2]), good, lower=lo, upper=hi)
+    with pytest.raises(ValueError, match="all be provided"):
+        fdp_fcr(np.array([0, 2]), good, y_true=y)
+
+    obj_nan = np.empty(3, dtype=object)
+    obj_nan[:] = ["a", float("nan"), "a"]
+    with pytest.raises(ValueError, match="finite"):
+        worst_group_coverage(np.array([1, 1, 0]), obj_nan)
+    obj_inf = np.empty(3, dtype=object)
+    obj_inf[:] = ["a", math.inf, "a"]
+    with pytest.raises(ValueError, match="finite"):
+        worst_group_coverage(np.array([1, 1, 0]), obj_inf)

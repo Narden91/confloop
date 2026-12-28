@@ -65,12 +65,13 @@ jobs:
 
           with tarfile.open(sdists[0], "r:gz") as tf:
               names = tf.getnames()
-          for bad in ("/paper/", "/dist/", "/development/", "/.agents/"):
+          for bad in ("/paper/", "/dist/", "/development/", "/examples/", "/.agents/"):
               assert not any(bad in n for n in names), f"Unexpected {bad} in sdist"
 
           with zipfile.ZipFile(wheels[0]) as zf:
               wnames = zf.namelist()
           assert "confloop/py.typed" in wnames, "Missing confloop/py.typed in wheel"
+          assert "confloop/adapters/_utils.py" in wnames, "Missing confloop/adapters/_utils.py in wheel"
           PY
 
       - name: Install wheel into clean venv and run smoke + docs checks

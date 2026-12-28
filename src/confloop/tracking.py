@@ -84,20 +84,17 @@ def _split_q(values: FloatArray, alpha: float) -> FloatArray:
 
 
 def _shrunk_log_scales(log_r: FloatArray, bins: IntArray, n_bins: int, prior: FloatArray, lam: float) -> FloatArray:
-    counts = np.bincount(bins, minlength=n_bins)
-    return np.stack(
-        [
-            (prior[b] if prior.ndim > log_r.ndim - 1 else prior)
-            if counts[b] == 0
-            else (
-                counts[b] * log_r[bins == b].mean(axis=0, dtype=np.float64)
-                + lam * (prior[b] if prior.ndim > log_r.ndim - 1 else prior)
-            )
-            / (counts[b] + lam)
-            for b in range(n_bins)
-        ],
-        axis=0,
-    )
+    counts = np.bincount(bins, minlength=n_bins).astype(np.float64)
+    prior_b = prior if prior.ndim > log_r.ndim - 1 else np.broadcast_to(prior, (n_bins, *log_r.shape[1:]))
+    if log_r.ndim == 1:
+        sums = np.bincount(bins, weights=log_r, minlength=n_bins)
+        denom = np.where(counts > 0.0, counts + lam, 1.0)
+        return np.asarray(np.where(counts > 0.0, (sums + lam * prior_b) / denom, prior_b), dtype=np.float64)
+    sums_nd = np.zeros((n_bins, *log_r.shape[1:]), dtype=np.float64)
+    np.add.at(sums_nd, bins, log_r)
+    c_view = counts.reshape((n_bins, *((1,) * (log_r.ndim - 1))))
+    denom_nd = np.where(c_view > 0.0, c_view + lam, 1.0)
+    return np.asarray(np.where(c_view > 0.0, (sums_nd + lam * prior_b) / denom_nd, prior_b), dtype=np.float64)
 
 
 def _nested_table(scores: FloatArray, bins: IntArray, n_bins: int, alpha: float, fb: FloatArray | None = None) -> FloatArray:
@@ -155,19 +152,23 @@ def weighted_conformal_quantile(
         srt1d = srt2d[:, 0]
         chunk_rows = max(1, min(nq, 125_000 // max(1, n)))
         buf = np.empty((chunk_rows, n), dtype=np.float64)
-        ge_buf = np.empty((chunk_rows, n), dtype=bool)
-        row_sums = sum_w / denom
+        row_thr = thr * denom
         fallback_val = float(srt1d[-1]) if cap_at_max else math.inf
+        last_idx = n - 1
         for start in range(0, nq, chunk_rows):
             end = min(nq, start + chunk_rows)
             rows = end - start
             chunk = buf[:rows]
             np.take(w[start:end], ord1d, axis=1, out=chunk)
-            np.divide(chunk, denom[start:end, None], out=chunk)
             np.cumsum(chunk, axis=1, out=chunk)
-            ge = np.greater_equal(chunk, thr, out=ge_buf[:rows])
-            idx = np.where(ge[:, -1], np.argmax(ge, axis=1), n - 1)
-            out[start:end, 0] = np.where(row_sums[start:end] < thr, fallback_val, srt1d[idx])
+            thr_slice = row_thr[start:end].tolist()
+            idx = np.fromiter(
+                (chunk[r].searchsorted(thr_slice[r], side="left") for r in range(rows)),
+                dtype=np.intp,
+                count=rows,
+            )
+            np.minimum(idx, last_idx, out=idx)
+            out[start:end, 0] = np.where(sum_w[start:end] < row_thr[start:end], fallback_val, srt1d[idx])
     else:
         norm_w = w / denom[:, None]
         col_idx = np.arange(n_cells)

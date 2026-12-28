@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 from collections.abc import Callable, Hashable, Sequence
 from typing import Any, Literal, Protocol
 
@@ -10,17 +9,8 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from confloop._contracts import as_finite_1d, reject_guarded
+from confloop.adapters._utils import _require_optional
 from confloop.selection import BatchConformalSelector, BatchSplit, SelectionResult
-
-
-def _require_optional(pkg: str, extra: str) -> Any:
-    try:
-        return importlib.import_module(pkg)
-    except ImportError as exc:
-        raise ImportError(
-            f"Optional dependency {pkg!r} is required for this adapter. "
-            f'Install it with: pip install "confloop[{extra}]"'
-        ) from exc
 
 
 class _RibsSchedulerProtocol(Protocol):

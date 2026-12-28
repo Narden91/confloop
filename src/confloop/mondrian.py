@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -62,22 +63,30 @@ def _validate_json_unit_id(unit_id: Hashable) -> str | int | float | bool | None
     )
 
 
+@lru_cache(maxsize=4096)
+def _pac_order_index(m: int, alpha: float, delta: float) -> int | None:
+    target = 1.0 - delta
+    if float(betainc(1, m, alpha)) < target:
+        return None
+    lo, hi = 0, m - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if float(betainc(m - mid, mid + 1, alpha)) >= target:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
 def pac_beta_binomial_quantile(scores: ArrayLike, alpha: float, delta: float) -> float:
     """Return smallest order statistic r achieving Beta(r, m+1-r) >= 1-alpha w.p. >= 1-delta."""
     reject_guarded(scores, alpha, delta, context="pac_beta_binomial_quantile")
     arr = as_finite_1d(scores, "scores")
     alpha_f, delta_f = validate_probability(alpha, "alpha"), validate_probability(delta, "delta")
-    m, target = arr.size, 1.0 - delta_f
-    if float(betainc(1, m, alpha_f)) < target:
+    idx = _pac_order_index(arr.size, alpha_f, delta_f)
+    if idx is None:
         return math.inf
-    lo, hi = 0, m - 1
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if float(betainc(m - mid, mid + 1, alpha_f)) >= target:
-            hi = mid
-        else:
-            lo = mid + 1
-    return float(np.partition(arr, lo)[lo])
+    return float(np.partition(arr, idx)[idx])
 
 
 @dataclass(frozen=True)
@@ -105,15 +114,19 @@ class MondrianTable:
         reject_guarded(pred_returns, context="MondrianTable.stratum_index")
         return np.searchsorted(self.bin_edges, as_finite_1d(pred_returns, "pred_returns"), side="left")
 
-    def scale_bounds(self, pred_returns: ArrayLike, raw_spreads: ArrayLike) -> tuple[FloatArray, FloatArray]:
-        """Compute calibrated ``(lower_half_width, upper_half_width)`` arrays."""
-        reject_guarded(pred_returns, raw_spreads, context="MondrianTable.scale_bounds")
+    def _scale_lookup(
+        self, pred_returns: ArrayLike, raw_spreads: ArrayLike, context: str
+    ) -> tuple[NDArray[np.intp], FloatArray]:
+        reject_guarded(pred_returns, raw_spreads, context=context)
         preds = as_finite_1d(pred_returns, "pred_returns")
         spreads = as_finite_1d(raw_spreads, "raw_spreads", non_negative=True)
         if preds.size != spreads.size:
             raise ValueError(f"Mismatched lengths: pred_returns={preds.size}, raw_spreads={spreads.size}.")
-        idx = np.searchsorted(self.bin_edges, preds, side="left")
-        eff_spreads = np.maximum(spreads, self.spread_floor)
+        return np.searchsorted(self.bin_edges, preds, side="left"), np.maximum(spreads, self.spread_floor)
+
+    def scale_bounds(self, pred_returns: ArrayLike, raw_spreads: ArrayLike) -> tuple[FloatArray, FloatArray]:
+        """Compute calibrated ``(lower_half_width, upper_half_width)`` arrays."""
+        idx, eff_spreads = self._scale_lookup(pred_returns, raw_spreads, "MondrianTable.scale_bounds")
         if self.asymmetric:
             if self.scales_lower is None or self.scales_upper is None:
                 raise ValueError("asymmetric MondrianTable requires scales_lower and scales_upper.")
@@ -126,16 +139,8 @@ class MondrianTable:
 
     def scale(self, pred_returns: ArrayLike, raw_spreads: ArrayLike) -> FloatArray:
         """Compute calibrated interval half-widths ``scales[g] * max(raw_spreads, spread_floor)``."""
-        reject_guarded(pred_returns, raw_spreads, context="MondrianTable.scale")
-        preds = as_finite_1d(pred_returns, "pred_returns")
-        spreads = as_finite_1d(raw_spreads, "raw_spreads", non_negative=True)
-        if preds.size != spreads.size:
-            raise ValueError(f"Mismatched lengths: pred_returns={preds.size}, raw_spreads={spreads.size}.")
-        return np.asarray(
-            self.scales[np.searchsorted(self.bin_edges, preds, side="left")]
-            * np.maximum(spreads, self.spread_floor),
-            dtype=np.float64,
-        )
+        idx, eff_spreads = self._scale_lookup(pred_returns, raw_spreads, "MondrianTable.scale")
+        return np.asarray(self.scales[idx] * eff_spreads, dtype=np.float64)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize table to JSON-safe Python primitives."""
@@ -164,26 +169,63 @@ class MondrianTable:
         schema_version = data.get("schema_version", 1)
         if isinstance(schema_version, bool) or schema_version != 1:
             raise ValueError(f"Unsupported MondrianTable schema_version: {schema_version!r}.")
+        horizon = as_non_bool_int(data["horizon"], "horizon", minimum=1)
+        alpha = validate_probability(_dec(data["alpha"]), "alpha")
+        delta = None if data.get("delta") is None else validate_probability(_dec(data["delta"]), "delta")
+        num_strata = as_non_bool_int(data["num_strata"], "num_strata", minimum=1)
+        bin_edges = _dec_arr(data["bin_edges"])
+        if (
+            bin_edges.ndim != 1
+            or bin_edges.size != num_strata - 1
+            or (bin_edges.size > 0 and not np.all(np.isfinite(bin_edges)))
+            or (bin_edges.size > 1 and np.any(np.diff(bin_edges) < 0.0))
+        ):
+            raise ValueError(
+                f"bin_edges must be a finite non-decreasing 1D array of length {num_strata - 1}."
+            )
+        scales = _dec_arr(data["scales"])
+        if scales.ndim != 1 or scales.size != num_strata or np.any(scales < 0.0):
+            raise ValueError(f"scales must be a non-negative 1D array of length {num_strata}.")
+        stratum_counts = tuple(as_non_bool_int(c, "stratum_counts", minimum=0) for c in data["stratum_counts"])
+        if len(stratum_counts) != num_strata:
+            raise ValueError(f"stratum_counts length ({len(stratum_counts)}) != num_strata ({num_strata}).")
+        spread_floor = as_finite_float(_dec(data["spread_floor"]), "spread_floor", non_negative=True)
+        if spread_floor <= 0.0:
+            raise ValueError(f"spread_floor must be strictly positive; got {spread_floor!r}.")
+        u_max = as_finite_float(_dec(data["u_max"]), "u_max", allow_inf=True, non_negative=True)
+        u1_scale = None if data.get("u1_scale") is None else as_finite_float(_dec(data["u1_scale"]), "u1_scale")
+        u2_scale = None if data.get("u2_scale") is None else as_finite_float(_dec(data["u2_scale"]), "u2_scale")
+        if (u1_scale is not None and u1_scale <= 0.0) or (u2_scale is not None and u2_scale <= 0.0):
+            raise ValueError("u1_scale and u2_scale must be strictly positive when provided.")
         cal_raw = data.get("cal_scores")
+        cal_scores: tuple[FloatArray, ...] | None = None
+        if cal_raw is not None:
+            cal_scores = tuple(_dec_arr(a) for a in cal_raw)
+            if len(cal_scores) != num_strata or any(a.ndim != 1 for a in cal_scores):
+                raise ValueError(f"cal_scores must contain {num_strata} 1D arrays.")
         asymmetric = bool(data.get("asymmetric", False))
         s_lo_raw, s_hi_raw = data.get("scales_lower"), data.get("scales_upper")
         s_lo = None if s_lo_raw is None else _dec_arr(s_lo_raw)
         s_hi = None if s_hi_raw is None else _dec_arr(s_hi_raw)
         if asymmetric and (s_lo is None or s_hi is None):
             raise ValueError("asymmetric MondrianTable requires scales_lower and scales_upper.")
+        if s_lo is not None and (s_lo.ndim != 1 or s_lo.size != num_strata):
+            raise ValueError(f"scales_lower must be a 1D array of length {num_strata}.")
+        if s_hi is not None and (s_hi.ndim != 1 or s_hi.size != num_strata):
+            raise ValueError(f"scales_upper must be a 1D array of length {num_strata}.")
         return cls(
-            horizon=int(data["horizon"]),
-            alpha=_dec(data["alpha"]),
-            delta=None if data.get("delta") is None else _dec(data["delta"]),
-            num_strata=int(data["num_strata"]),
-            bin_edges=_dec_arr(data["bin_edges"]),
-            scales=_dec_arr(data["scales"]),
-            stratum_counts=tuple(int(c) for c in data["stratum_counts"]),
-            spread_floor=_dec(data["spread_floor"]),
-            u_max=_dec(data["u_max"]),
-            u1_scale=None if data.get("u1_scale") is None else _dec(data["u1_scale"]),
-            u2_scale=None if data.get("u2_scale") is None else _dec(data["u2_scale"]),
-            cal_scores=None if cal_raw is None else tuple(_dec_arr(a) for a in cal_raw),
+            horizon=horizon,
+            alpha=alpha,
+            delta=delta,
+            num_strata=num_strata,
+            bin_edges=bin_edges,
+            scales=scales,
+            stratum_counts=stratum_counts,
+            spread_floor=spread_floor,
+            u_max=u_max,
+            u1_scale=u1_scale,
+            u2_scale=u2_scale,
+            cal_scores=cal_scores,
             asymmetric=asymmetric,
             scales_lower=s_lo,
             scales_upper=s_hi,
@@ -372,6 +414,51 @@ class MondrianHorizonCalibrator:
         groups = list(np.array_split(np.argsort(preds, kind="mergesort"), num_strata))
         return num_strata, np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64), groups
 
+    def _fit_stratum_scales(
+        self,
+        sorted_scores: tuple[FloatArray, ...],
+        *,
+        apply_pac: bool,
+        signed_residuals: bool,
+    ) -> tuple[FloatArray, FloatArray | None, FloatArray | None]:
+        n_groups = len(sorted_scores)
+        if signed_residuals:
+            alpha_tail = 0.5 * self.alpha
+            dg_tail = 0.5 * (self.delta / n_groups) if (apply_pac and self.delta is not None) else None
+            lo_list: list[float] = []
+            hi_list: list[float] = []
+            for sg in sorted_scores:
+                m_g = sg.size
+                if dg_tail is not None:
+                    idx = _pac_order_index(m_g, alpha_tail, dg_tail)
+                    hi_list.append(math.inf if idx is None else float(sg[idx]))
+                    lo_list.append(math.inf if idx is None else float(-sg[m_g - 1 - idx]))
+                else:
+                    k = math.ceil((m_g + 1) * (1.0 - alpha_tail))
+                    hi_list.append(math.inf if k > m_g else float(sg[k - 1]))
+                    lo_list.append(math.inf if k > m_g else float(-sg[m_g - k]))
+            scales_lower = np.asarray(lo_list, dtype=np.float64)
+            scales_upper = np.asarray(hi_list, dtype=np.float64)
+            scales = np.maximum(scales_lower, scales_upper)
+            scales_lower.setflags(write=False)
+            scales_upper.setflags(write=False)
+            scales.setflags(write=False)
+            return scales, scales_lower, scales_upper
+
+        dg = (self.delta / n_groups) if (apply_pac and self.delta is not None) else None
+        s_list: list[float] = []
+        for sg in sorted_scores:
+            m_g = sg.size
+            if dg is not None:
+                idx = _pac_order_index(m_g, self.alpha, dg)
+                s_list.append(math.inf if idx is None else float(sg[idx]))
+            else:
+                k = math.ceil((m_g + 1) * (1.0 - self.alpha))
+                s_list.append(math.inf if k > m_g else float(sg[k - 1]))
+        scales = np.asarray(s_list, dtype=np.float64)
+        scales.setflags(write=False)
+        return scales, None, None
+
     def fit_horizon(
         self,
         horizon: int,
@@ -457,73 +544,24 @@ class MondrianHorizonCalibrator:
         eff_spreads = np.maximum(spreads, resolved_floor)
         num_strata, edges, groups = self._resolve_strata(preds, val_preds, bin_edges)
 
-        scales_lower: FloatArray | None = None
-        scales_upper: FloatArray | None = None
-        if signed_residuals:
-            r_signed = (targets - preds) / eff_spreads
-            r_lower = -r_signed
-            r_upper = r_signed
-            alpha_tail = 0.5 * self.alpha
-            if apply_pac:
-                assert self.delta is not None
-                dg_tail = 0.5 * (self.delta / len(groups))
-                scales_lower = np.array(
-                    [pac_beta_binomial_quantile(r_lower[g], alpha_tail, dg_tail) for g in groups], dtype=np.float64
-                )
-                scales_upper = np.array(
-                    [pac_beta_binomial_quantile(r_upper[g], alpha_tail, dg_tail) for g in groups], dtype=np.float64
-                )
-            else:
-                scales_lower = np.array(
-                    [
-                        math.inf
-                        if math.ceil((g.size + 1) * (1.0 - alpha_tail)) > g.size
-                        else float(np.sort(r_lower[g])[math.ceil((g.size + 1) * (1.0 - alpha_tail)) - 1])
-                        for g in groups
-                    ],
-                    dtype=np.float64,
-                )
-                scales_upper = np.array(
-                    [
-                        math.inf
-                        if math.ceil((g.size + 1) * (1.0 - alpha_tail)) > g.size
-                        else float(np.sort(r_upper[g])[math.ceil((g.size + 1) * (1.0 - alpha_tail)) - 1])
-                        for g in groups
-                    ],
-                    dtype=np.float64,
-                )
-            scales = np.maximum(scales_lower, scales_upper)
-            scales_lower.setflags(write=False)
-            scales_upper.setflags(write=False)
-            residuals_for_scores = r_signed
-        else:
-            residuals = np.abs(preds - targets) / eff_spreads
-            if apply_pac:
-                assert self.delta is not None
-                dg = self.delta / len(groups)
-                scales = np.array(
-                    [pac_beta_binomial_quantile(residuals[g], self.alpha, dg) for g in groups], dtype=np.float64
-                )
-            else:
-                scales = np.array(
-                    [
-                        math.inf
-                        if math.ceil((g.size + 1) * (1.0 - self.alpha)) > g.size
-                        else float(np.sort(residuals[g])[math.ceil((g.size + 1) * (1.0 - self.alpha)) - 1])
-                        for g in groups
-                    ],
-                    dtype=np.float64,
-                )
-            residuals_for_scores = residuals
-
-        edges.setflags(write=False)
-        scales.setflags(write=False)
+        residuals_for_scores = (
+            (targets - preds) / eff_spreads if signed_residuals else np.abs(preds - targets) / eff_spreads
+        )
         cal_scores_list: list[FloatArray] = []
-        cal_spreads = np.empty_like(spreads)
-        for g_idx, g in enumerate(groups):
+        for g in groups:
             sg = np.sort(residuals_for_scores[g]).astype(np.float64, copy=False)
             sg.setflags(write=False)
             cal_scores_list.append(sg)
+        cal_scores_tuple = tuple(cal_scores_list)
+        scales, scales_lower, scales_upper = self._fit_stratum_scales(
+            cal_scores_tuple,
+            apply_pac=apply_pac,
+            signed_residuals=signed_residuals,
+        )
+
+        edges.setflags(write=False)
+        cal_spreads = np.empty_like(spreads)
+        for g_idx, g in enumerate(groups):
             cal_spreads[g] = scales[g_idx] * eff_spreads[g]
         finite_cal = cal_spreads[np.isfinite(cal_spreads)]
         u_max = float(np.quantile(finite_cal, self.u_max_quantile)) if finite_cal.size else math.inf
@@ -539,7 +577,7 @@ class MondrianHorizonCalibrator:
             u_max=u_max,
             u1_scale=u1_scale,
             u2_scale=u2_scale,
-            cal_scores=tuple(cal_scores_list),
+            cal_scores=cal_scores_tuple,
             asymmetric=bool(signed_residuals),
             scales_lower=scales_lower,
             scales_upper=scales_upper,

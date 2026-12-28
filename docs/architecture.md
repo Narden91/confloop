@@ -31,7 +31,8 @@ confloop/
 │   ├── cascade.py              # BettingCUSUM (mixture/Page-CUSUM), GuardBandDeferral, Welch-Satterthwaite, CascadeGate
 │   ├── metrics.py              # Read-only diagnostic metrics (circular MBB, worst-group coverage, pinball, etc.)
 │   └── adapters/               # Lazy optional adapters (loaded only on explicit submodule import/call)
-│       ├── __init__.py         # Zero eager imports
+│       ├── __init__.py         # Lazy PEP 562 submodule loader (zero eager imports)
+│       ├── _utils.py           # Shared lazy optional-dependency importer
 │       ├── ribs.py             # pyribs ask/tell conformal wrapper (confloop[qd])
 │       ├── botorch.py          # BoTorch posterior wrapper (confloop[bo])
 │       ├── sklearn.py          # scikit-learn regressor wrapper (confloop[sk])
@@ -113,6 +114,6 @@ sequenceDiagram
 
 Optional ecosystem groups (`qd`, `bo`, `sk`, `torch`) are declared under `[project.optional-dependencies]` in `pyproject.toml` and wrapped in `src/confloop/adapters/`:
 
-- `confloop.adapters.__init__` performs zero eager submodule or third-party imports.
-- Each adapter (`ribs`, `botorch`, `sklearn`, `torch`) uses `importlib.import_module` inside function/method calls, raising `ImportError` with `pip install "confloop[<extra>]"` when the extra is missing.
+- `confloop.adapters.__init__` uses PEP 562 `__getattr__` so importing `confloop.adapters` performs zero eager submodule or third-party imports, while attribute access and `from confloop.adapters import *` load adapter modules lazily.
+- Each adapter (`ribs`, `botorch`, `sklearn`, `torch`) calls the shared `_require_optional` helper in `adapters/_utils.py` inside function/method calls, raising `ImportError` with `pip install "confloop[<extra>]"` when the extra is missing.
 - `tests/test_isolation.py` installs a custom `sys.meta_path` import blocker rejecting `torch`, `sklearn`, `ribs`, `botorch`, and `mujoco`, imports `confloop`, `confloop.contracts`, and `confloop.adapters` (plus its submodules), exercises all core operators and metrics, and confirms none of those packages (nor `pandas` or `matplotlib`) load in a fresh subprocess.

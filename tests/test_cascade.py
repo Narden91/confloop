@@ -11,7 +11,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from scipy import integrate
 
-from confloop import ConformalCascadeGate, GuardBandDeferral
+from confloop import ConformalCascadeGate, GuardBandDeferral, GuardedLabels, LeakageError
 from confloop.cascade import (
     BettingCUSUM,
     CascadeDecision,
@@ -375,3 +375,53 @@ def test_conformal_cascade_gate_three_tier_routing() -> None:
     dec_no_bak = gate_no_backup.route(p_value=0.5, residual=2.0, threshold=1.0)
     assert dec_no_bak.tier == "slow"
     assert dec_no_bak.reason == "shift_alarm_no_backup"
+
+
+@pytest.mark.parametrize("mode", ["mixture", "page_cusum"])
+@pytest.mark.parametrize("kappa", [0.5, (0.25, 0.5, 0.75)])
+def test_betting_cusum_update_batch_matches_scalar_update(
+    mode: str,
+    kappa: float | tuple[float, ...],
+) -> None:
+    rng = np.random.default_rng(202612)
+    p_stream = np.concatenate([rng.uniform(0.05, 1.0, size=60), rng.beta(0.3, 3.0, size=25)])
+    c_scalar = BettingCUSUM(alpha=0.05, kappa=kappa, mode=mode)  # type: ignore[arg-type]
+    c_batch = BettingCUSUM(alpha=0.05, kappa=kappa, mode=mode)  # type: ignore[arg-type]
+
+    scalar_alarms = np.array([c_scalar.update(float(p)) for p in p_stream], dtype=np.bool_)
+    batch_alarms = c_batch.update_batch(p_stream)
+
+    np.testing.assert_array_equal(batch_alarms, scalar_alarms)
+    assert c_batch.steps == c_scalar.steps
+    assert c_batch.wealth == pytest.approx(c_scalar.wealth, rel=1e-12, abs=1e-12)
+    assert c_batch.state_dict()["reserves"] == pytest.approx(c_scalar.state_dict()["reserves"], rel=1e-12)
+    assert c_batch.state_dict()["wealths"] == pytest.approx(c_scalar.state_dict()["wealths"], rel=1e-12)
+
+    assert c_batch.update_batch([]).shape == (0,)
+    with pytest.raises(ValueError, match="p_values"):
+        c_batch.update_batch([0.2, 1.2])
+    with pytest.raises(LeakageError):
+        c_batch.update_batch(GuardedLabels(p_stream))  # type: ignore[arg-type]
+
+
+def test_cascade_gate_route_exception_atomicity() -> None:
+    cusum = BettingCUSUM(alpha=0.05)
+    guard = GuardBandDeferral(0.0, 10.0, u_ref=0.5, min_tur=2.0)
+    gate = ConformalCascadeGate(cusum=cusum, guard_band=guard, confirm_windows=2)
+
+    gate.route(p_value=0.4, residual=2.0, threshold=1.0, interval=(2.0, 8.0), u_ai=2.0)
+    steps_before = cusum.steps
+    wealth_before = cusum.wealth
+    streak_before = gate.violation_streak
+
+    for bad_kwargs, pattern in (
+        ({"p_value": 0.01, "residual": 2.0, "threshold": 1.0, "interval": (2.0,)}, "2-tuple"),
+        ({"p_value": 0.01, "residual": 2.0, "threshold": 1.0, "interval": (8.0, 2.0), "u_ai": 2.0}, "lower"),
+        ({"p_value": 0.01, "residual": 2.0, "threshold": 1.0, "interval": (2.0, 8.0)}, "u_ai"),
+        ({"p_value": 0.01, "residual": 2.0, "threshold": 1.0, "backup_uncertainty": -1.0}, "backup_uncertainty"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            gate.route(**bad_kwargs)  # type: ignore[arg-type]
+        assert cusum.steps == steps_before
+        assert cusum.wealth == pytest.approx(wealth_before)
+        assert gate.violation_streak == streak_before

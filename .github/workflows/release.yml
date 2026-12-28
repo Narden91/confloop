@@ -5,6 +5,15 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Manual dispatch target (production PyPI runs only on v* tags)"
+        required: true
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - testpypi
 
 permissions:
   contents: read
@@ -27,6 +36,26 @@ jobs:
           uv build
           uvx twine check dist/*
 
+      - name: Verify sdist exclusions and wheel contents
+        run: |
+          uv run --python 3.12 --no-project python - <<'PY'
+          import glob, tarfile, zipfile
+
+          sdists = glob.glob("dist/*.tar.gz")
+          wheels = glob.glob("dist/*.whl")
+          assert len(sdists) == 1 and len(wheels) == 1, (sdists, wheels)
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+          for bad in ("/paper/", "/dist/", "/development/", "/examples/", "/.agents/"):
+              assert not any(bad in n for n in names), f"Unexpected {bad} in sdist"
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              wnames = zf.namelist()
+          assert "confloop/py.typed" in wnames, "Missing confloop/py.typed in wheel"
+          assert "confloop/adapters/_utils.py" in wnames, "Missing confloop/adapters/_utils.py in wheel"
+          PY
+
       - name: Verify built wheel in isolated venv
         run: |
           uv venv /tmp/release_smoke_venv --python 3.12
@@ -48,8 +77,31 @@ jobs:
           name: dist
           path: dist/
 
+  publish-testpypi:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/confloop
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to TestPyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
   publish-pypi:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: pypi

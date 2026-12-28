@@ -125,7 +125,7 @@ print(f"selected={res.selected_index.tolist()}, decision={decision.decision}, TU
 | `MondrianHorizonCalibrator`, `pac_beta_binomial_quantile` | `confloop.mondrian` | Correlated multi-step rollouts and heteroscedastic regimes | Unit-isolated Mondrian strata, $O(\log m)$ `betainc` PAC quantiles, symmetric/asymmetric CQR, versioned JSON `to_dict`/`from_dict` |
 | `DelayBlockTracker` | `confloop.tracking` | Periodic series with delayed feedback `K` | Unclipped `Phase-ACI+`, exact `datetime64[ns]` `int64` timestamps, bounded `max_pending` & `expire_before`, `timestamp_tol` |
 | `CalSelectPlus`, `MatchedClockControls`, `weighted_conformal_quantile` | `confloop.tracking` | Calendar granularity selection & weighted quantiles | Multi-fold chronological Winkler selection, zero-parameter clock baselines, chunk-vectorized weighted conformal quantile |
-| `BettingCUSUM`, `GuardBandDeferral`, `ConformalCascadeGate` | `confloop.cascade` | Online shift detection and conformity routing | Multi-`kappa` / `page_cusum` e-processes with `state_dict`, JCGM 101/106 `w_guard`, `decide_batch`, `welch_satterthwaite_df` |
+| `BettingCUSUM`, `GuardBandDeferral`, `ConformalCascadeGate` | `confloop.cascade` | Online shift detection and conformity routing | Multi-`kappa` / `page_cusum` e-processes (`update_batch`, `state_dict`), JCGM 101/106 `w_guard`, `decide_batch`, `welch_satterthwaite_df` |
 | Anti-leakage & RNG contracts | `confloop.contracts` | Data leakage, lookahead, and RNG cross-talk | `GuardedLabels`, recursive `reject_guarded`, `check_disjoint_units`, `check_chronological_timestamps`, `IsolatedRNGStreams` |
 | Diagnostic Metrics | `confloop.metrics` | Statistical evaluation of closed-loop runs | Beta-Binomial check, Winkler score, pinball loss, worst-group coverage, FDP/FCR, AURC, circular MBB CI, Holm–Bonferroni |
 
@@ -296,8 +296,8 @@ print(
 | :--- | :--- | :--- | :--- |
 | `confloop[qd]` | `confloop.adapters.ribs` | `ConformalRibsSelector` | Unit-isolated `BatchConformalSelector` wrapper for `pyribs` `Scheduler.ask()` / `tell()` loops |
 | `confloop[bo]` | `confloop.adapters.botorch` | `BoTorchConformalSelector`, `botorch_posterior_select` | Detaches `BoTorch` posterior mean/variance tensors to 1D NumPy for `C-thin` selection |
-| `confloop[sk]` | `confloop.adapters.sklearn` | `ConformalSklearnRegressor` | Pairs scikit-learn regressors with `MondrianHorizonCalibrator` and optional `GuardBandDeferral` |
-| `confloop[torch]` | `confloop.adapters.torch` | `torch_ensemble_guard`, `torch_mondrian_intervals` | Evaluates JCGM 101/106 ensemble guards (without $1/\sqrt{T}$ shrinkage) and device/dtype-preserving Mondrian intervals |
+| `confloop[sk]` | `confloop.adapters.sklearn` | `ConformalSklearnRegressor` | Pairs scikit-learn regressors with `MondrianHorizonCalibrator` (unit-group split safe) and optional `GuardBandDeferral` |
+| `confloop[torch]` | `confloop.adapters.torch` | `torch_ensemble_guard`, `torch_mondrian_intervals` | Evaluates vectorized JCGM 101/106 ensemble guards (without $1/\sqrt{T}$ shrinkage) and device/dtype-preserving Mondrian intervals (including `bfloat16`) |
 
 ## Validity Boundaries
 

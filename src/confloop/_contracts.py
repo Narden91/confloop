@@ -69,49 +69,62 @@ class GuardedLabels:
         return f"GuardedLabels(shape={self._data.shape}, dtype={self._data.dtype}, tag={self._tag!r})"
 
 
+_SAFE_EXACT_TYPES: frozenset[type] = frozenset(
+    (int, float, bool, str, bytes, type(None), np.float64, np.float32, np.int64, np.int32, np.bool_)
+)
+
+
+def _raise_guarded(item: GuardedLabels, context: str) -> None:
+    where = f" in {context}" if context else ""
+    raise LeakageError(
+        f"Guarded '{item.tag}' labels cannot enter calibrator, selector, or optimizer state{where}."
+    )
+
+
 def reject_guarded(*values: Any, context: str = "") -> None:
     """Raise LeakageError if any argument (or nested container) holds GuardedLabels."""
-    stack: list[Any] = list(values)
-    seen_ids: set[int] = set()
-    while stack:
-        item = stack.pop()
+    pending: list[Any] | None = None
+    for item in values:
+        item_type = type(item)
+        if item_type in _SAFE_EXACT_TYPES or (item_type is np.ndarray and item.dtype != object):
+            continue
         if isinstance(item, GuardedLabels):
-            where = f" in {context}" if context else ""
-            raise LeakageError(
-                f"Guarded '{item.tag}' labels cannot enter calibrator, selector, or optimizer state{where}."
-            )
+            _raise_guarded(item, context)
+        if pending is None:
+            pending = [item]
+        else:
+            pending.append(item)
+    if pending is None:
+        return
+
+    seen_ids: set[int] = set()
+    while pending:
+        item = pending.pop()
+        item_type = type(item)
+        if item_type in _SAFE_EXACT_TYPES or (item_type is np.ndarray and item.dtype != object):
+            continue
+        if isinstance(item, GuardedLabels):
+            _raise_guarded(item, context)
+        obj_id = id(item)
+        if obj_id in seen_ids:
+            continue
         if isinstance(item, Mapping):
-            obj_id = id(item)
-            if obj_id in seen_ids:
-                continue
             seen_ids.add(obj_id)
-            stack.extend(item.keys())
-            stack.extend(item.values())
+            pending.extend(item.keys())
+            pending.extend(item.values())
         elif isinstance(item, (tuple, list, set, frozenset)):
-            obj_id = id(item)
-            if obj_id in seen_ids:
-                continue
             seen_ids.add(obj_id)
-            stack.extend(item)
+            pending.extend(item)
         elif dataclasses.is_dataclass(item) and not isinstance(item, type):
-            obj_id = id(item)
-            if obj_id in seen_ids:
-                continue
             seen_ids.add(obj_id)
             for field in dataclasses.fields(item):
-                stack.append(getattr(item, field.name))
+                pending.append(getattr(item, field.name))
         elif isinstance(item, np.ndarray) and item.dtype == object:
-            obj_id = id(item)
-            if obj_id in seen_ids:
-                continue
             seen_ids.add(obj_id)
-            stack.extend(item.flat)
+            pending.extend(item.flat)
         elif isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray, range, memoryview)):
-            obj_id = id(item)
-            if obj_id in seen_ids:
-                continue
             seen_ids.add(obj_id)
-            stack.extend(item)
+            pending.extend(item)
 
 
 def unwrap_diagnostic_array(values: Any, *, dtype: DTypeLike | None = None) -> NDArray[Any]:
