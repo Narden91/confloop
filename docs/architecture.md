@@ -20,7 +20,6 @@ confloop/
 ├── CHANGELOG.md                # Release history
 ├── README.md                   # Quickstart, badges, operator table, validity overview
 ├── docs/                       # User and architecture documentation
-├── examples/                   # Pure NumPy/SciPy runnable workflows and benchmarks
 ├── src/confloop/
 │   ├── __init__.py             # Flat public API
 │   ├── py.typed                # PEP 561 marker

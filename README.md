@@ -131,14 +131,6 @@ print(f"selected={res.selected_index.tolist()}, decision={decision.decision}, TU
 
 ## Usage Examples
 
-Runnable pure NumPy/SciPy scripts and scaling benchmarks also live in [`examples/`](examples/):
-
-- [`examples/01_batch_selection_qd_bo.py`](examples/01_batch_selection_qd_bo.py) — `C-thin` vs `C-rank`, weighted p-values, and FCR intervals
-- [`examples/02_mondrian_pac_rollout.py`](examples/02_mondrian_pac_rollout.py) — Asymmetric Mondrian PAC calibration and JSON round-trip
-- [`examples/03_delayed_periodic_tracking.py`](examples/03_delayed_periodic_tracking.py) — Online `datetime64[ns]` delayed tracking, bounded queue, and `CalSelectPlus`
-- [`examples/04_cascade_metrology_deferral.py`](examples/04_cascade_metrology_deferral.py) — Multi-`kappa` / Page-CUSUM detection and JCGM 106 `w_guard` routing
-- [`examples/bench_core.py`](examples/bench_core.py) — Core runtime and memory scaling benchmark
-
 ### 1. Batch Selection & Selective FCR Intervals
 
 ```python

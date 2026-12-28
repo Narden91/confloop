@@ -58,7 +58,7 @@ Issues = "https://github.com/Narden91/confloop/issues"
 packages = ["src/confloop"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["paper", "dist", "development", ".agents"]
+exclude = ["paper", "dist", "development", "examples", ".agents"]
 
 [tool.ruff]
 target-version = "py310"
