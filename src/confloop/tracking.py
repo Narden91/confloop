@@ -137,6 +137,7 @@ def weighted_conformal_quantile(
     sum_w, nq = w.sum(axis=1), w.shape[0]
     if np.any(sum_w <= 0.0):
         raise ValueError("Each query must have strictly positive calibration weight sum.")
+    tw: FloatArray
     if test_weight is None:
         tw = np.ones(nq, dtype=np.float64)
     elif isinstance(test_weight, bool):
