@@ -10,7 +10,7 @@
 [![Typing](https://img.shields.io/badge/typing-mypy%20strict%20%7C%20PEP%20561-2A6DB2?style=flat-square)](pyproject.toml)
 [![Code Style](https://img.shields.io/badge/code%20style-ruff-D7FF64?style=flat-square&logo=ruff&logoColor=111111)](https://docs.astral.sh/ruff/)
 [![PyPI](https://img.shields.io/pypi/v/confloop?style=flat-square&color=0D9488&label=PyPI)](https://pypi.org/project/confloop/)
-[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25715827-007EC6?style=flat-square)](https://doi.org/10.5281/zenodo.25715827)
+[![Concept DOI](https://img.shields.io/badge/Concept%20DOI-10.5281%2Fzenodo.25715827-007EC6?style=flat-square)](https://doi.org/10.5281/zenodo.25715827)
 [![License: MIT](https://img.shields.io/badge/license-MIT-F59E0B?style=flat-square)](LICENSE)
 
 [Installation](#installation) • [Quickstart](#quickstart) • [Operators](#operators-at-a-glance) • [Examples](#usage-examples) • [Adapters](#optional-adapters) • [Validity](#validity-boundaries) • [Docs](#documentation) • [API](#public-api) • [Citation](#citation)
@@ -126,7 +126,7 @@ print(f"selected={res.selected_index.tolist()}, decision={decision.decision}, TU
 | `MondrianHorizonCalibrator`, `pac_beta_binomial_quantile` | `confloop.mondrian` | Correlated multi-step rollouts and heteroscedastic regimes | Unit-isolated Mondrian strata, $O(\log m)$ `betainc` PAC quantiles, symmetric/asymmetric CQR, versioned JSON `to_dict`/`from_dict` |
 | `DelayBlockTracker` | `confloop.tracking` | Periodic series with delayed feedback `K` | Unclipped `Phase-ACI+`, exact `datetime64[ns]` `int64` timestamps, bounded `max_pending` & `expire_before`, `timestamp_tol` |
 | `CalSelectPlus`, `MatchedClockControls`, `weighted_conformal_quantile` | `confloop.tracking` | Calendar granularity selection & weighted quantiles | Multi-fold chronological Winkler selection, zero-parameter clock baselines, chunk-vectorized weighted conformal quantile |
-| `BettingCUSUM`, `GuardBandDeferral`, `ConformalCascadeGate` | `confloop.cascade` | Online shift detection and conformity routing | Multi-`kappa` / `page_cusum` e-processes (`update_batch`, `state_dict`), JCGM 101/106 `w_guard`, `decide_batch`, `welch_satterthwaite_df` |
+| `BettingCUSUM`, `online_conformal_pvalue`, `GuardBandDeferral`, `ConformalCascadeGate` | `confloop.cascade` | Online shift detection and conformity routing | Smoothed online p-values, multi-`kappa` / `page_cusum` e-processes (`update_batch`, `state_dict`), JCGM 101/106 `w_guard`, `decide_batch`, `welch_satterthwaite_df` |
 | Anti-leakage & RNG contracts | `confloop.contracts` | Data leakage, lookahead, and RNG cross-talk | `GuardedLabels`, recursive `reject_guarded`, `check_disjoint_units`, `check_chronological_timestamps`, `IsolatedRNGStreams` |
 | Diagnostic Metrics | `confloop.metrics` | Statistical evaluation of closed-loop runs | Beta-Binomial check, Winkler score, pinball loss, worst-group coverage, FDP/FCR, AURC, circular MBB CI, Holm–Bonferroni |
 
@@ -174,9 +174,11 @@ import numpy as np
 from confloop import MondrianHorizonCalibrator, pac_beta_binomial_quantile
 
 rng = np.random.default_rng(7)
-n_cal, n_test = 240, 120
+n_val, n_cal, n_test = 160, 240, 120
 
 cal = MondrianHorizonCalibrator(n_strata=4, alpha=0.10, delta=0.10, min_stratum_size=40)
+pred_val = rng.normal(size=n_val)
+spread_val = rng.uniform(0.5, 1.5, size=n_val)
 pred_cal = rng.normal(size=n_cal)
 spread_cal = rng.uniform(0.5, 1.5, size=n_cal)
 y_cal = pred_cal + spread_cal * (rng.exponential(scale=0.7, size=n_cal) - 0.35)
@@ -186,7 +188,10 @@ table = cal.fit_horizon(
     pred_returns=pred_cal,
     target_returns=y_cal,
     raw_spreads=spread_cal,
+    val_pred_returns=pred_val,
+    val_raw_spreads=spread_val,
     unit_ids=[f"ep_cal_{i}" for i in range(n_cal)],
+    val_unit_ids=[f"ep_val_{i}" for i in range(n_val)],
     signed_residuals=True,
 )
 restored = MondrianHorizonCalibrator.from_dict(json.loads(json.dumps(cal.to_dict(include_unit_ids=True))))
@@ -234,21 +239,27 @@ print(
 
 ```python
 import numpy as np
-from confloop import ConformalCascadeGate, GuardBandDeferral
-from confloop.cascade import BettingCUSUM, welch_satterthwaite_df
+from confloop import BettingCUSUM, ConformalCascadeGate, GuardBandDeferral, online_conformal_pvalue
+from confloop.cascade import welch_satterthwaite_df
 
+rng = np.random.default_rng(7)
+past_scores = rng.exponential(scale=1.0, size=30)
+p_online = online_conformal_pvalue(past_scores, current_score=1.1, rng=rng)
 cusum = BettingCUSUM(alpha=0.05, kappa=(0.25, 0.5, 0.75), mode="mixture")
 guard = GuardBandDeferral(
     tolerance_low=0.0, tolerance_high=10.0, u_ref=0.1, min_tur=4.0, w_guard=0.15
 )
 router = ConformalCascadeGate(cusum=cusum, guard_band=guard, confirm_windows=2)
 
-out_ok = router.route(p_value=0.45, interval=(2.0, 4.0), u_ai=0.5)
+out_ok = router.route(p_value=p_online, interval=(2.0, 4.0), u_ai=0.5)
 out_defer = router.route(p_value=0.40, interval=(9.2, 10.6), u_ai=0.5)
 batch = guard.decide_batch(np.array([2.0, 9.2]), np.array([4.0, 10.6]), u_ai=0.5)
 nu_eff = welch_satterthwaite_df([0.06, 0.08], [10.0, np.inf])
 
-print(f"{out_ok.tier}/{out_ok.reason} | {out_defer.tier}/{out_defer.reason} | batch={batch['decisions'].tolist()} | nu_eff={nu_eff:.1f}")
+print(
+    f"p={p_online:.3f} | {out_ok.tier}/{out_ok.reason} | {out_defer.tier}/{out_defer.reason} | "
+    f"batch={batch['decisions'].tolist()} | nu_eff={nu_eff:.1f}"
+)
 ```
 
 ### 5. Evaluation Metrics & Anti-Leakage Contracts
@@ -295,9 +306,9 @@ print(
 
 | Extra | Module | Entry Points | Purpose |
 | :--- | :--- | :--- | :--- |
-| `confloop[qd]` | `confloop.adapters.ribs` | `ConformalRibsSelector` | Unit-isolated `BatchConformalSelector` wrapper for `pyribs` `Scheduler.ask()` / `tell()` loops |
+| `confloop[qd]` | `confloop.adapters.ribs` | `ConformalRibsSelector` | Unit-isolated `BatchConformalSelector` wrapper for `pyribs` `Scheduler.ask()` / `tell()` loops (`tell_mode="archive" \| "full_tell"`) |
 | `confloop[bo]` | `confloop.adapters.botorch` | `BoTorchConformalSelector`, `botorch_posterior_select` | Detaches `BoTorch` posterior mean/variance tensors to 1D NumPy for `C-thin` selection |
-| `confloop[sk]` | `confloop.adapters.sklearn` | `ConformalSklearnRegressor` | Pairs scikit-learn regressors with `MondrianHorizonCalibrator` (unit-group split safe) and optional `GuardBandDeferral` |
+| `confloop[sk]` | `confloop.adapters.sklearn` | `ConformalSklearnRegressor` | Pairs scikit-learn regressors with `MondrianHorizonCalibrator` (3-way spread split, `.predict()`, `get_params()` / `set_params()`) and optional `GuardBandDeferral` |
 | `confloop[torch]` | `confloop.adapters.torch` | `torch_ensemble_guard`, `torch_mondrian_intervals` | Evaluates vectorized JCGM 101/106 ensemble guards (without $1/\sqrt{T}$ shrinkage) and device/dtype-preserving Mondrian intervals (including `bfloat16`) |
 
 ## Validity Boundaries
@@ -306,11 +317,11 @@ print(
 | :--- | :--- | :--- |
 | `BatchConformalSelector` (`strategy="thin"`) | Finite-sample exact | Conditional FDR `<= q` given past rounds under exchangeable batch scores; uniform thinning keeps validity when discoveries exceed capacity. |
 | `weighted_lexicographic_pvalues` | Finite-sample weighted | Super-uniform conformal p-values under exact likelihood-ratio weights (`sum(weights_cal) > 0`). |
-| `bh_fcr_intervals` | Selective FCR | Benjamini–Yekutieli FCR `<= q` when `cal_residuals` are independent of the selection event `selected_index`. |
+| `bh_fcr_intervals` | Selective FCR | Benjamini–Yekutieli FCR `<= q` (`dependence="by_harmonic"` default under arbitrary dependence; `"independent_simple"` under independent units & monotone selection) with fresh `cal_residuals` (see also Bao et al., 2024, *Biometrika*). |
 | `BatchConformalSelector` (`strategy="rank"`) | Negative control (invalid) | Ranking discoveries by predicted score breaks exchangeability when capacity binds and can exceed `q`. |
-| `pac_beta_binomial_quantile` & `MondrianHorizonCalibrator` | Finite-sample PAC | Training-conditional coverage `>= 1 - alpha` with probability `>= 1 - delta` on independent calibration units; returns `+inf` if a stratum cannot certify `(alpha, delta)`. |
-| `weighted_conformal_quantile` | Finite-sample weighted | Weighted split-conformal coverage bound with exact total-variation shift term (Barber et al., 2023). |
-| `BettingCUSUM` | Anytime-valid e-process / ARL | `mode="mixture"` satisfies Ville's inequality (`P(exists t: M_t >= 1/alpha) <= alpha`) including multi-`kappa` mixtures; `mode="page_cusum"` provides sequential `ARL >= 1/alpha` control. |
+| `pac_beta_binomial_quantile` & `MondrianHorizonCalibrator` | Finite-sample PAC | Training-conditional coverage `>= 1 - alpha` with probability `>= 1 - delta` on independent calibration units (pass separate `val_*` splits to avoid calibration-fitted edges/floor); returns `+inf` if a stratum cannot certify `(alpha, delta)`. |
+| `weighted_conformal_quantile` | Finite-sample weighted | Weighted split-conformal coverage bound with `test_weight=1.0` default and exact total-variation shift term (Barber et al., 2023). |
+| `BettingCUSUM` & `online_conformal_pvalue` | Anytime-valid e-process / ARL | `mode="mixture"` satisfies Ville's inequality (`P(exists t: M_t >= 1/alpha) <= alpha`) for sequentially super-uniform online p-values (`online_conformal_pvalue`); do not feed fixed split-CP p-values. |
 | `DelayBlockTracker` (`Phase-ACI+`) | Shift-tolerant asymptotic | Tracks nonstationary periodic series under feedback delay `K`, targeting `O(1 / N_eff)` coverage error rather than finite-sample exactness. |
 | `GuardBandDeferral` | Metrology rule (JCGM 101/106) | Classifies intervals against `[T_L, T_U]` with `w_guard` without `1/sqrt(T)` or `1/sqrt(n_cal)` shrinkage; TUR assumes valid `u_ai` and `u_ref`. |
 
@@ -318,10 +329,10 @@ print(
 
 Top-level imports from `confloop`:
 
-- **Classes**: `BatchConformalSelector`, `MondrianHorizonCalibrator`, `DelayBlockTracker`, `CalSelectPlus`, `GuardBandDeferral`, `ConformalCascadeGate`
+- **Classes**: `BatchConformalSelector`, `BettingCUSUM`, `MondrianHorizonCalibrator`, `DelayBlockTracker`, `CalSelectPlus`, `MatchedClockControls`, `GuardBandDeferral`, `ConformalCascadeGate`
 - **Contracts**: `GuardedLabels`, `IsolatedRNGStreams`, `LeakageError`
-- **Functions**: `bh_select`, `uniform_thin`, `weighted_lexicographic_pvalues`, `bh_fcr_intervals`, `pac_beta_binomial_quantile`, `weighted_conformal_quantile`
-- **Metadata**: `__version__` (`"0.5.0"`)
+- **Functions**: `bh_select`, `uniform_thin`, `weighted_lexicographic_pvalues`, `bh_fcr_intervals`, `online_conformal_pvalue`, `pac_beta_binomial_quantile`, `weighted_conformal_quantile`
+- **Metadata**: `__version__` (`"0.5.1"`)
 
 Additional submodule exports:
 
@@ -329,7 +340,7 @@ Additional submodule exports:
 - `confloop.selection`: `lexicographic_pvalues`, `weighted_lexicographic_pvalues`, `bh_fcr_intervals`, `BatchSplit`, `SelectionResult`
 - `confloop.mondrian`: `MondrianTable`
 - `confloop.tracking`: `MatchedClockControls`
-- `confloop.cascade`: `BettingCUSUM`, `GuardDecision`, `CascadeDecision`, `welch_satterthwaite_df`
+- `confloop.cascade`: `online_conformal_pvalue`, `BettingCUSUM`, `GuardDecision`, `CascadeDecision`, `welch_satterthwaite_df`
 - `confloop.metrics`: `beta_binomial_coverage_check`, `winkler_score`, `pinball_loss`, `fdp_fcr`, `worst_group_coverage`, `aurc`, `moving_block_bootstrap_ci`, `holm_bonferroni`
 - `confloop.adapters`: `ribs`, `botorch`, `sklearn`, `torch` (lazy submodules)
 
@@ -343,23 +354,25 @@ Detailed guides and architecture notes live in [`docs/`](docs/index.md):
 - [Validity Boundaries](docs/validity.md) — Guarantee tiers, required assumptions, negative controls, and JCGM 101/106 rules.
 - [Metrics & Anti-Leakage Contracts](docs/metrics-and-contracts.md) — Read-only diagnostic functions and runtime leakage guards.
 - [API Reference](docs/api-reference.md) — Full public signatures, dataclasses, and exceptions.
+- [Contributing](CONTRIBUTING.md) — Local setup, quality gates, core LOC budget, and optional adapter testing.
 
 ## Development
 
-Run the full local quality suite from the repository root:
+Run the local quality suite from the repository root (see [CONTRIBUTING.md](CONTRIBUTING.md) for full contributor guidelines):
 
 ```bash
 ruff check .
 mypy --strict src/confloop
-pytest -q
+pytest -W error -rs --cov=confloop --cov-fail-under=90
 ```
 
-The test suite covers Hypothesis property checks across all modules (`C-thin` vs `C-rank` negative control, invariants in `mondrian`, `tracking`, `cascade`, and `metrics`), 1,000-draw Monte Carlo checks for `pac_beta_binomial_quantile`, `datetime64[ns]` 1-ns precision and bounded queues under delayed periodic shifts, multi-`kappa` / Page-CUSUM shift detection, adversarial numerical edge cases, lazy adapter mocks, anti-leakage checks, and subprocess import isolation blocking heavy optional dependencies.
+The test suite covers Hypothesis property checks across all modules (`C-thin` vs `C-rank` negative control, invariants in `mondrian`, `tracking`, `cascade`, and `metrics`), 1,000-draw Monte Carlo checks for `pac_beta_binomial_quantile`, `datetime64[ns]` 1-ns precision and bounded queues under delayed periodic shifts, online vs. fixed split-CP checks for `BettingCUSUM`, adversarial numerical edge cases, mock and real-dependency adapter tests (enforced with zero skips in the Linux `adapters-real-deps` CI job), anti-leakage checks, and subprocess import isolation blocking heavy optional dependencies.
 
 ## References
 
 - Benjamini, Y., & Hochberg, Y. (1995). Controlling the false discovery rate: a practical and powerful approach to multiple testing. *Journal of the Royal Statistical Society: Series B*.
 - Benjamini, Y., & Yekutieli, D. (2005). False discovery rate–adjusted multiple confidence intervals for selected parameters. *Journal of the American Statistical Association*.
+- Bao, Y., Huo, Y., Ren, H., & Zou, C. (2024). Selective conformal inference with false coverage-statement rate control. *Biometrika*, 111(3), 727–742 (`arXiv:2301.00584`).
 - Jin, Y., & Candès, E. J. (2023). Selection by prediction with conformal p-values. *Journal of Machine Learning Research*.
 - Vovk, V. (2012). Conditional validity of inductive conformal predictors. *Asian Conference on Machine Learning (ACML)*.
 - Barber, R. F., Candès, E. J., Ramdas, A., & Tibshirani, R. J. (2023). Conformal prediction beyond exchangeability. *The Annals of Statistics*.
@@ -373,16 +386,19 @@ The test suite covers Hypothesis property checks across all modules (`C-thin` vs
 
 ## Citation
 
-Citation metadata is provided in [`CITATION.cff`](CITATION.cff):
+Citation metadata lives in [`CITATION.cff`](CITATION.cff):
+
+- **Concept DOI** (`10.5281/zenodo.25715827`): cites `confloop` across all versions and resolves to the latest release.
+- **Version `0.5.0` DOI** (`10.5281/zenodo.25715828`): cites the archived `0.5.0` release.
 
 ```bibtex
 @software{nardone2026confloop,
   author  = {Nardone, Emanuele},
   title   = {confloop: Closed-Loop Conformal Prediction in Python},
-  version = {0.5.0},
+  version = {0.5.1},
   year    = {2026},
   license = {MIT},
-  doi     = {10.5281/zenodo.25715828},
+  doi     = {10.5281/zenodo.25715827},
   url     = {https://github.com/Narden91/confloop}
 }
 ```

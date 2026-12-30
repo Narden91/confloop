@@ -166,13 +166,26 @@ def bh_fcr_intervals(
     selected_index: ArrayLike,
     n_test: int,
     q: float,
+    *,
+    dependence: Literal["by_harmonic", "independent_simple"] = "by_harmonic",
 ) -> tuple[FloatArray, FloatArray]:
     """Construct Benjamini-Yekutieli FCR-adjusted split-conformal intervals for selected units.
 
-    Note: Exact finite-sample FCR <= q holds when ``cal_residuals`` are independent of the
-    selection event ``selected_index`` (e.g., from a fresh calibration split). Reusing the same
-    calibration scores for both selection p-values and interval quantiles relies on approximate
-    independence (or large calibration size) across selection and interval construction.
+    Parameters
+    ----------
+    dependence : {"by_harmonic", "independent_simple"}, default="by_harmonic"
+        ``"by_harmonic"`` divides ``q`` by the harmonic number ``H_{n_test}``
+        (Benjamini & Yekutieli, 2005, Theorem 2) for valid FCR control under arbitrary
+        dependence and general selection rules. ``"independent_simple"`` uses the sharper
+        unadjusted level ``q * |S| / n_test`` (BY Theorem 1), which requires independent test
+        units and a monotone (R_min-stable) selection rule.
+
+    Notes
+    -----
+    Exact finite-sample FCR <= q requires ``cal_residuals`` to be independent of the selection
+    event ``selected_index`` (e.g., from a fresh calibration split). For selective conformal
+    inference with shared calibration data, see Bao et al. (2024, Biometrika 111(3):727-742,
+    arXiv:2301.00584).
     """
     reject_guarded(
         cal_residuals,
@@ -181,8 +194,11 @@ def bh_fcr_intervals(
         selected_index,
         n_test,
         q,
+        dependence,
         context="bh_fcr_intervals",
     )
+    if dependence not in ("by_harmonic", "independent_simple"):
+        raise ValueError(f"dependence must be 'by_harmonic' or 'independent_simple'; got {dependence!r}.")
     res = as_finite_1d(cal_residuals, "cal_residuals", non_negative=True)
     means = as_finite_1d(pred_means, "pred_means")
     scales = as_finite_1d(pred_scales, "pred_scales")
@@ -214,7 +230,11 @@ def bh_fcr_intervals(
     if sel.size == 0:
         return np.empty((0,), dtype=np.float64), np.empty((0,), dtype=np.float64)
 
-    alpha_fcr = min(1.0, q_f * float(sel.size) / float(n_test_i))
+    if dependence == "by_harmonic":
+        harmonic = math.fsum(1.0 / k_idx for k_idx in range(1, n_test_i + 1))
+        alpha_fcr = min(1.0, q_f * float(sel.size) / (float(n_test_i) * harmonic))
+    else:
+        alpha_fcr = min(1.0, q_f * float(sel.size) / float(n_test_i))
     m = res.size
     k = math.ceil((m + 1) * (1.0 - alpha_fcr))
     half: FloatArray

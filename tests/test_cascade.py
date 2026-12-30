@@ -425,3 +425,75 @@ def test_cascade_gate_route_exception_atomicity() -> None:
         assert cusum.steps == steps_before
         assert cusum.wealth == pytest.approx(wealth_before)
         assert gate.violation_streak == streak_before
+
+
+def test_online_conformal_pvalue_and_betting_cusum_ville() -> None:
+    from confloop import BettingCUSUM as TopBettingCUSUM
+    from confloop import online_conformal_pvalue
+
+    assert TopBettingCUSUM is BettingCUSUM
+    # Empty history returns tie_key directly
+    assert online_conformal_pvalue([], 1.5, tie_key=0.4) == pytest.approx(0.4)
+    # past=[1.0, 2.0, 2.0, 4.0], curr=2.0 -> n_gt=1, n_eq=2 -> (1 + 0.5 * 3) / 5 = 0.5
+    assert online_conformal_pvalue([1.0, 2.0, 2.0, 4.0], 2.0, tie_key=0.5) == pytest.approx(0.5)
+    # Positional rng argument matches keyword rng= with identical seed
+    p_pos = online_conformal_pvalue([1.0, 2.0, 2.0, 4.0], 2.0, np.random.default_rng(7))
+    p_kw = online_conformal_pvalue([1.0, 2.0, 2.0, 4.0], 2.0, rng=np.random.default_rng(7))
+    assert p_pos == pytest.approx(p_kw)
+    assert 0.0 < p_pos <= 1.0
+    with pytest.raises(LeakageError):
+        online_conformal_pvalue(GuardedLabels([1.0, 2.0]), 1.5)  # type: ignore[arg-type]
+
+    # Sequential smoothed online p-values obey Ville's bound <= alpha under exchangeable null
+    rng = np.random.default_rng(2026)
+    alpha = 0.05
+    n_trials, n_steps = 200, 120
+    false_alarms = 0
+    for _ in range(n_trials):
+        scores = rng.normal(size=n_steps)
+        cusum = BettingCUSUM(alpha=alpha, kappa=0.5, mode="mixture")
+        for t in range(n_steps):
+            p_t = online_conformal_pvalue(scores[:t], float(scores[t]), rng)
+            if cusum.update(p_t):
+                false_alarms += 1
+                break
+    assert false_alarms / n_trials <= alpha + 0.04
+
+
+def test_online_vs_fixed_split_conformal_pvalues_ville_bound() -> None:
+    """Fixed-calibration split p-values violate Ville's bound (> 2*alpha), while online p-values stay <= alpha."""
+    from confloop import online_conformal_pvalue
+
+    rng = np.random.default_rng(202607)
+    alpha = 0.05
+    n_trials = 300
+    n_steps = 200
+    m_cal = 25
+
+    fa_online = 0
+    fa_fixed = 0
+    for _ in range(n_trials):
+        scores = rng.normal(size=n_steps)
+        cusum_online = BettingCUSUM(alpha=alpha, mode="mixture")
+        for t in range(n_steps):
+            if cusum_online.update(online_conformal_pvalue(scores[:t], float(scores[t]), rng)):
+                fa_online += 1
+                break
+
+        cal_scores = rng.normal(size=m_cal)
+        stream_scores = rng.normal(size=n_steps)
+        cusum_fixed = BettingCUSUM(alpha=alpha, mode="mixture")
+        for t in range(n_steps):
+            s_t = float(stream_scores[t])
+            n_gt = int(np.sum(cal_scores > s_t))
+            n_eq = int(np.sum(cal_scores == s_t))
+            u_t = float(rng.uniform(0.0, 1.0))
+            p_fixed = (n_gt + u_t * (n_eq + 1)) / (m_cal + 1)
+            if cusum_fixed.update(p_fixed):
+                fa_fixed += 1
+                break
+
+    online_rate = fa_online / n_trials
+    fixed_rate = fa_fixed / n_trials
+    assert online_rate <= alpha + 0.02
+    assert fixed_rate > 2.0 * alpha

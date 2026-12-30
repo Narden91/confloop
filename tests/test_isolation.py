@@ -98,8 +98,20 @@ _ = pac_beta_binomial_quantile(rng.exponential(size=200), 0.1, 0.1)
 mon = MondrianHorizonCalibrator(n_strata=3, alpha=0.1, delta=0.1, min_stratum_size=20)
 pred = rng.normal(size=120)
 spr = rng.uniform(0.3, 1.0, size=120)
-mon.fit_horizon(1, pred, pred + 0.1 * rng.normal(size=120), spr, unit_ids=range(120), signed_residuals=True)
-_ = mon.predict_interval(1, pred[:5], spr[:5], unit_ids=range(120, 125))
+val_pred = rng.normal(size=60)
+val_spr = rng.uniform(0.3, 1.0, size=60)
+mon.fit_horizon(
+    1,
+    pred,
+    pred + 0.1 * rng.normal(size=120),
+    spr,
+    unit_ids=range(120),
+    val_pred_returns=val_pred,
+    val_raw_spreads=val_spr,
+    val_unit_ids=range(120, 180),
+    signed_residuals=True,
+)
+_ = mon.predict_interval(1, pred[:5], spr[:5], unit_ids=range(180, 185))
 _ = MondrianHorizonCalibrator.from_dict(mon.to_dict())
 
 # 3. Tracking
@@ -142,11 +154,11 @@ print("ISOLATION_OK", confloop.__version__)
 
 def test_clean_subprocess_blocks_heavy_dependencies() -> None:
     proc = subprocess.run(
-        [sys.executable, "-c", _ISOLATION_SCRIPT],
+        [sys.executable, "-W", "error", "-c", _ISOLATION_SCRIPT],
         capture_output=True,
         text=True,
         check=False,
         timeout=60,
     )
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
-    assert "ISOLATION_OK 0.5.0" in proc.stdout
+    assert "ISOLATION_OK 0.5.1" in proc.stdout

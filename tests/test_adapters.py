@@ -153,6 +153,124 @@ def test_ribs_adapter_ask_select_and_unit_isolation(monkeypatch: pytest.MonkeyPa
         assert len(sched.told) == 1
         assert sched.told[0][0].shape == (res.selected_index.size,)
 
+    # _FakeScheduler (no .archive) skips tell when selected_index.size == 0 without UnboundLocalError
+    sched_empty = _FakeScheduler(cands)
+    sel_empty_obj = ConformalRibsSelector(q=0.2, cal_fraction=0.5, rng=11)
+    empty_cands, empty_res = sel_empty_obj.ask_select(
+        sched_empty,
+        score_fn,
+        eval_fn,
+        threshold=-100.0,
+        capacity=3,
+        tell_selected=True,
+    )
+    assert empty_res.selected_index.size == 0
+    assert empty_cands.shape[0] == 0
+    assert len(sched_empty.told) == 0
+
+    # Real pyribs Scheduler exposes .archive.add() and rejects subset-length tell() or consecutive ask()
+    class _FakeArchive:
+        def __init__(self) -> None:
+            self.added: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            self.cells: dict[tuple[int, ...], tuple[float, np.ndarray]] = {}
+
+        def add(self, sol: Any, obj: Any, meas: Any) -> None:
+            s_arr = np.asarray(sol)
+            o_arr = np.asarray(obj)
+            m_arr = np.asarray(meas)
+            self.added.append((s_arr, o_arr, m_arr))
+            for s_row, o_val, m_row in zip(s_arr, o_arr, m_arr, strict=True):
+                key = tuple(np.round(m_row, 6).tolist())
+                prev = self.cells.get(key)
+                if prev is None or float(o_val) > prev[0]:
+                    self.cells[key] = (float(o_val), s_row)
+
+    class _StrictPyribsScheduler:
+        def __init__(self, candidates: np.ndarray) -> None:
+            self._candidates = candidates
+            self.archive = _FakeArchive()
+            self._last_called: str | None = None
+            self.told_batches: list[tuple[np.ndarray, np.ndarray]] = []
+
+        def ask(self) -> np.ndarray:
+            if self._last_called == "ask":
+                raise RuntimeError("ask() called twice without tell()")
+            self._last_called = "ask"
+            return self._candidates
+
+        def tell(self, objective: Any, measures: Any, **fields: Any) -> None:
+            o_arr = np.asarray(objective, dtype=np.float64)
+            m_arr = np.asarray(measures, dtype=np.float64)
+            if len(o_arr) != len(self._candidates) or len(m_arr) != len(self._candidates):
+                raise ValueError("tell() expects full ask() batch length")
+            if not (np.all(np.isfinite(o_arr)) and np.all(np.isfinite(m_arr))):
+                raise ValueError("tell() rejects NaN/inf")
+            self._last_called = "tell"
+            self.told_batches.append((o_arr, m_arr))
+            self.archive.add(self._candidates, o_arr, m_arr)
+
+    # 1) tell_mode="archive" routes BOTH cal and selected solutions via archive.add()
+    strict_sched = _StrictPyribsScheduler(cands)
+    ribs_strict = ConformalRibsSelector(q=0.2, cal_fraction=0.5, rng=11)
+    sel_strict, _res_strict = ribs_strict.ask_select(
+        strict_sched,
+        score_fn,
+        eval_fn,
+        threshold=0.0,
+        capacity=3,
+        tell_selected=True,
+        tell_mode="archive",
+    )
+    assert len(strict_sched.archive.added) == 1
+    assert strict_sched.archive.added[0][0].shape[0] == 15 + sel_strict.shape[0]
+    assert len(strict_sched.told_batches) == 0
+
+    # tell_mode="archive" with selected_index.size == 0 still adds cal solutions safely
+    strict_empty = _StrictPyribsScheduler(cands)
+    ribs_strict_empty = ConformalRibsSelector(q=0.2, cal_fraction=0.5, rng=11)
+    sel_s_empty, res_s_empty = ribs_strict_empty.ask_select(
+        strict_empty,
+        score_fn,
+        eval_fn,
+        threshold=-100.0,
+        capacity=3,
+        tell_selected=True,
+        tell_mode="archive",
+    )
+    assert res_s_empty.selected_index.size == 0
+    assert sel_s_empty.shape[0] == 0
+    assert len(strict_empty.archive.added) == 1
+    assert strict_empty.archive.added[0][0].shape[0] == 15
+
+    # 2) tell_mode="full_tell" completes multiple ask/tell rounds with dominated occupied-cell sentinels
+    multi_sched = _StrictPyribsScheduler(cands)
+    ribs_multi = ConformalRibsSelector(q=0.2, cal_fraction=0.5, rng=17)
+    for rnd in range(2):
+        sel_r, res_r = ribs_multi.ask_select(
+            multi_sched,
+            score_fn,
+            eval_fn,
+            threshold=0.0,
+            capacity=3,
+            unit_ids=[f"r{rnd}_u_{i}" for i in range(30)],
+            tell_selected=True,
+            tell_mode="full_tell",
+        )
+        assert sel_r.shape[0] == res_r.selected_index.size
+    assert len(multi_sched.told_batches) == 2
+    # Dominated sentinel rows reuse an occupied anchor measure with min_obj - 1.0 -> zero archive pollution
+    assert len(multi_sched.archive.cells) <= 30
+
+    with pytest.raises(ValueError, match="tell_mode"):
+        ribs_multi.ask_select(
+            multi_sched,
+            score_fn,
+            eval_fn,
+            threshold=0.0,
+            tell_selected=True,
+            tell_mode="bad",  # type: ignore[arg-type]
+        )
+
     # Unit ID leakage across ask rounds raises ValueError
     with pytest.raises(ValueError, match="Overlapping unit IDs"):
         ribs_sel.ask_select(sched, score_fn, eval_fn, threshold=0.0, unit_ids=[f"u_{i}" for i in range(30)])
@@ -256,22 +374,16 @@ def test_sklearn_adapter_modes_intervals_and_decisions(monkeypatch: pytest.Monke
                 return preds, np.full(len(X), 0.5)
             return preds
 
-    class _SpreadEst:
-        def fit(self, X: np.ndarray, y: np.ndarray) -> _SpreadEst:
-            return self
-
-        def predict(self, X: np.ndarray) -> np.ndarray:
-            return np.full(len(X), 0.4)
-
     rng = np.random.default_rng(19)
     X = rng.uniform(1.0, 5.0, size=(200, 2))
     y = 2.0 * X[:, 0] + rng.normal(0.0, 0.3, size=200)
 
-    # 1) Unit-ones fallback with internal split
+    # 1) Unit-ones fallback with internal split (omits val_* -> emits UserWarning)
     cal_small = MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20)
     guard = GuardBandDeferral(tolerance_low=2.5, tolerance_high=9.5)
     reg_plain = ConformalSklearnRegressor(_LinearEst(), calibrator=cal_small, guard_band=guard)
-    reg_plain.fit(X, y, cal_fraction=0.5, rng=19)
+    with pytest.warns(UserWarning, match="val_pred_returns"):
+        reg_plain.fit(X, y, cal_fraction=0.5, rng=19)
     lo, hi = reg_plain.predict_interval(X[:15])
     assert lo.shape == (15,)
     assert hi.shape == (15,)
@@ -279,7 +391,7 @@ def test_sklearn_adapter_modes_intervals_and_decisions(monkeypatch: pytest.Monke
     decs = reg_plain.predict_decision(X[:15])
     assert decs["decisions"].shape == (15,)
 
-    # 2) return_std=True + explicit X_cal, y_cal with disjoint unit IDs
+    # 2) return_std=True + explicit X_cal, y_cal with disjoint unit IDs and explicit edges/floor
     cal_std = MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20)
     reg_std = ConformalSklearnRegressor(
         _LinearEst(support_return_std=True),
@@ -293,22 +405,79 @@ def test_sklearn_adapter_modes_intervals_and_decisions(monkeypatch: pytest.Monke
         y_cal=y[100:],
         unit_ids=range(100),
         cal_unit_ids=range(100, 200),
+        bin_edges=np.array([5.5]),
+        spread_floor=0.5,
     )
     lo2, hi2 = reg_std.predict_interval(X[:10], unit_ids=range(200, 210))
     assert np.all(hi2 > lo2)
     with pytest.raises(ValueError, match="guard_band"):
         reg_std.predict_decision(X[:10])
 
-    # 3) spread_estimator mode
+    # 3) spread_estimator mode uses held-out residuals (never collapses on memorizing estimators)
+    class _MemorizingEst:
+        def __init__(self) -> None:
+            self._train_x: np.ndarray = np.empty((0, 2))
+            self._train_y: np.ndarray = np.empty((0,))
+
+        def fit(self, X_in: np.ndarray, y_in: np.ndarray) -> _MemorizingEst:
+            self._train_x = np.asarray(X_in).copy()
+            self._train_y = np.asarray(y_in).copy()
+            return self
+
+        def predict(self, X_in: np.ndarray) -> np.ndarray:
+            out = np.zeros(len(X_in), dtype=np.float64)
+            for idx_r, row in enumerate(np.asarray(X_in)):
+                matches = np.all(self._train_x == row, axis=1)
+                out[idx_r] = float(self._train_y[matches][0]) if np.any(matches) else 2.0 * float(row[0])
+            return out
+
+    class _RecordingSpreadEst:
+        def __init__(self) -> None:
+            self.seen_targets: np.ndarray = np.empty((0,))
+
+        def fit(self, X_in: np.ndarray, y_in: np.ndarray) -> _RecordingSpreadEst:
+            self.seen_targets = np.asarray(y_in, dtype=np.float64).copy()
+            return self
+
+        def predict(self, X_in: np.ndarray) -> np.ndarray:
+            return np.full(len(X_in), max(0.1, float(np.mean(self.seen_targets))))
+
     cal_sp = MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20)
-    reg_sp = ConformalSklearnRegressor(_LinearEst(), calibrator=cal_sp, spread_estimator=_SpreadEst())
-    reg_sp.fit(X[:100], y[:100], X_cal=X[100:], y_cal=y[100:], fit_spread_estimator=True)
+    rec_spread = _RecordingSpreadEst()
+    reg_sp = ConformalSklearnRegressor(_MemorizingEst(), calibrator=cal_sp, spread_estimator=rec_spread)
+    reg_sp.fit(X[:100], y[:100], X_cal=X[100:], y_cal=y[100:], fit_spread_estimator=True, rng=23)
+    assert rec_spread.seen_targets.size > 0
+    assert float(np.mean(rec_spread.seen_targets)) > 0.05
+    pts = reg_sp.predict(X[:8])
+    assert pts.shape == (8,)
     lo3, hi3 = reg_sp.predict_interval(X[:8])
     assert np.all(hi3 > lo3)
+    assert reg_sp.get_params()["horizon"] == 1
+    reg_sp.set_params(horizon=2)
+    assert reg_sp.horizon == 2
+    reg_sp.set_params(horizon=1)
 
     # GuardedLabels blocked
     with pytest.raises(LeakageError):
         reg_sp.predict_interval(GuardedLabels(X[:5]))  # type: ignore[arg-type]
+
+    # 4) Negative spread_estimator predictions are clamped to 0.0 (not rejected as negative)
+    class _NegSpreadEst:
+        def fit(self, X_in: np.ndarray, y_in: np.ndarray) -> _NegSpreadEst:
+            return self
+
+        def predict(self, X_in: np.ndarray) -> np.ndarray:
+            return np.full(len(X_in), -0.05, dtype=np.float64)
+
+    reg_neg = ConformalSklearnRegressor(
+        _LinearEst(),
+        calibrator=MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20),
+        spread_estimator=_NegSpreadEst(),
+    )
+    reg_neg.fit(X[:100], y[:100], X_cal=X[100:], y_cal=y[100:], fit_spread_estimator=True, rng=29)
+    lo_neg, hi_neg = reg_neg.predict_interval(X[:8])
+    assert np.all(np.isfinite(lo_neg))
+    assert np.all(hi_neg > lo_neg)
 
 
 def test_torch_adapter_ensemble_and_mondrian_device_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -368,7 +537,14 @@ def test_torch_adapter_ensemble_and_mondrian_device_dtype(monkeypatch: pytest.Mo
     cal = MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20)
     preds = rng.normal(size=100)
     spreads = rng.uniform(0.3, 1.0, size=100)
-    cal.fit_horizon(1, preds, preds + 0.2 * rng.normal(size=100), spreads)
+    cal.fit_horizon(
+        1,
+        preds,
+        preds + 0.2 * rng.normal(size=100),
+        spreads,
+        val_pred_returns=rng.normal(size=60),
+        val_raw_spreads=rng.uniform(0.3, 1.0, size=60),
+    )
 
     t_pred = _FakeTorchTensor(preds[:6].astype(np.float32), device="cuda:1", dtype="torch.float32")
     t_spread = _FakeTorchTensor(spreads[:6].astype(np.float32), device="cuda:1", dtype="torch.float32")
@@ -437,9 +613,18 @@ def test_sklearn_adapter_group_split_and_spread_validation(monkeypatch: pytest.M
     est = _TrackingEst()
     cal = MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20)
     reg = ConformalSklearnRegressor(est, calibrator=cal)
-    reg.fit(X, y, unit_ids=[int(g) for g in group_ids], allow_duplicate_units=True, rng=7)
+    reg.fit(
+        X,
+        y,
+        unit_ids=[int(g) for g in group_ids],
+        allow_duplicate_units=True,
+        rng=7,
+        bin_edges=np.array([0.0]),
+        spread_floor=0.1,
+    )
 
-    cal_units = cal.fitted_unit_ids_[1]
+    assert cal.horizons == ()
+    cal_units = reg.calibrator_.fitted_unit_ids_[1]
     assert len(cal_units) > 0
     assert est.seen_train_groups.isdisjoint(cal_units)
 
@@ -509,7 +694,193 @@ def test_torch_adapter_bfloat16_and_2d_vectorized_parity(monkeypatch: pytest.Mon
     cal = MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20)
     p = rng.normal(size=100)
     s = rng.uniform(0.3, 1.0, size=100)
-    cal.fit_horizon(1, p, p + 0.1 * rng.normal(size=100), s)
+    cal.fit_horizon(
+        1,
+        p,
+        p + 0.1 * rng.normal(size=100),
+        s,
+        val_pred_returns=rng.normal(size=60),
+        val_raw_spreads=rng.uniform(0.3, 1.0, size=60),
+    )
     lo_t, hi_t = torch_mondrian_intervals(cal, 1, _FakeBF16Tensor(p[:5]), _FakeBF16Tensor(s[:5]))
     assert lo_t.dtype == "torch.bfloat16"
     assert hi_t.dtype == "torch.bfloat16"
+
+
+def test_ribs_real_dependency_integration() -> None:
+    pytest.importorskip("ribs")
+    from ribs.archives import GridArchive
+    from ribs.emitters import GaussianEmitter
+    from ribs.schedulers import Scheduler
+
+    from confloop.adapters.ribs import ConformalRibsSelector
+
+    def score_fn(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return np.sum(np.square(x), axis=1), np.full(len(x), 0.25)
+
+    def eval_fn(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # Negate objective for maximization in pyribs while selection minimizes sum of squares
+        return -np.sum(np.square(x), axis=1), x[:, :2]
+
+    # 1) Multi-round Scheduler loop using tell_mode="full_tell"
+    archive_full = GridArchive(solution_dim=2, dims=[10, 10], ranges=[(-4.0, 4.0), (-4.0, 4.0)])
+    emitter_full = GaussianEmitter(archive_full, sigma=0.5, x0=np.zeros(2), batch_size=20, seed=0)
+    sched_full = Scheduler(archive_full, [emitter_full])
+    sel_full = ConformalRibsSelector(q=0.25, cal_fraction=0.5, rng=12)
+
+    max_inserted = 0
+    for rnd in range(2):
+        selected, res = sel_full.ask_select(
+            sched_full,
+            score_fn,
+            eval_fn,
+            threshold=2.0,
+            capacity=4,
+            unit_ids=[f"full_{rnd}_{i}" for i in range(20)],
+            tell_selected=True,
+            tell_mode="full_tell",
+        )
+        assert selected.shape[0] == res.selected_index.size
+        max_inserted += 10 + res.selected_index.size
+    assert 0 < len(archive_full) <= max_inserted
+
+    # 2) Single-round Scheduler using tell_mode="archive"
+    archive_sub = GridArchive(solution_dim=2, dims=[10, 10], ranges=[(-4.0, 4.0), (-4.0, 4.0)])
+    emitter_sub = GaussianEmitter(archive_sub, sigma=0.5, x0=np.zeros(2), batch_size=20, seed=1)
+    sched_sub = Scheduler(archive_sub, [emitter_sub])
+    sel_sub = ConformalRibsSelector(q=0.25, cal_fraction=0.5, rng=13)
+    selected_sub, res_sub = sel_sub.ask_select(
+        sched_sub,
+        score_fn,
+        eval_fn,
+        threshold=2.0,
+        capacity=4,
+        tell_selected=True,
+        tell_mode="archive",
+    )
+    assert selected_sub.shape[0] == res_sub.selected_index.size
+    assert 0 < len(archive_sub) <= 10 + res_sub.selected_index.size
+
+
+def test_sklearn_real_dependency_integration() -> None:
+    sklearn_base = pytest.importorskip("sklearn.base")
+    sklearn_ensemble = pytest.importorskip("sklearn.ensemble")
+    sklearn_linear = pytest.importorskip("sklearn.linear_model")
+
+    from confloop.adapters.sklearn import ConformalSklearnRegressor
+
+    rng = np.random.default_rng(77)
+    X = rng.normal(size=(260, 4))
+    noise = 0.25 + 0.5 * np.abs(X[:, 0])
+    y = 1.5 * X[:, 0] - 0.8 * X[:, 1] + rng.normal(0.0, noise)
+
+    rf_mean = sklearn_ensemble.RandomForestRegressor(n_estimators=15, random_state=0)
+    rf_spread = sklearn_ensemble.RandomForestRegressor(n_estimators=15, random_state=1)
+    cal = MondrianHorizonCalibrator(n_strata=2, alpha=0.10, delta=None, min_stratum_size=20)
+    reg = ConformalSklearnRegressor(rf_mean, calibrator=cal, spread_estimator=rf_spread)
+
+    reg.fit(X[:200], y[:200], fit_spread_estimator=True, cal_fraction=0.5, spread_fraction=0.3, rng=77)
+    preds = reg.predict(X[200:])
+    lo, hi = reg.predict_interval(X[200:])
+    assert preds.shape == (60,)
+    assert np.all(hi > lo)
+    assert float(np.median(hi - lo)) > 0.1
+    assert cal.horizons == ()
+
+    # get_params / set_params and sklearn.base.clone isolation
+    params = reg.get_params(deep=True)
+    assert params["estimator__n_estimators"] == 15
+    reg.set_params(estimator__n_estimators=12)
+    assert reg.estimator.n_estimators == 12
+
+    cloned = sklearn_base.clone(reg)
+    assert not cloned.is_fitted_
+    assert cloned.calibrator.horizons == ()
+    with pytest.raises(RuntimeError, match="fitted"):
+        cloned.predict(X[200:])
+    with pytest.raises(RuntimeError, match="fitted"):
+        cloned.predict_interval(X[200:])
+
+    # Ridge spread_estimator can predict negative values on extrapolation -> clamped safely to 0.0
+    X_lin = rng.uniform(0.0, 2.0, size=(200, 1))
+    y_lin = 2.0 * X_lin[:, 0] + 0.05 * (2.0 - X_lin[:, 0]) * rng.normal(size=200)
+    reg_ridge = ConformalSklearnRegressor(
+        sklearn_linear.Ridge(alpha=1.0),
+        calibrator=MondrianHorizonCalibrator(n_strata=2, alpha=0.10, delta=None, min_stratum_size=20),
+        spread_estimator=sklearn_linear.Ridge(alpha=0.1),
+    )
+    reg_ridge.fit(X_lin, y_lin, fit_spread_estimator=True, cal_fraction=0.5, spread_fraction=0.3, rng=5)
+    X_extrap = np.array([[50.0], [-50.0], [100.0]])
+    lo_ex, hi_ex = reg_ridge.predict_interval(X_extrap)
+    assert np.all(np.isfinite(lo_ex))
+    assert np.all(np.isfinite(hi_ex))
+    assert np.all(lo_ex <= hi_ex)
+
+
+def test_botorch_real_dependency_integration() -> None:
+    pytest.importorskip("botorch")
+    torch = pytest.importorskip("torch")
+    from botorch.fit import fit_gpytorch_mll
+    from botorch.models import SingleTaskGP
+    from gpytorch.mlls import ExactMarginalLogLikelihood
+
+    from confloop.adapters.botorch import BoTorchConformalSelector
+
+    torch.manual_seed(0)
+    train_x = torch.linspace(0.0, 1.0, 12, dtype=torch.float64).unsqueeze(-1)
+    train_y = torch.sin(2.0 * torch.pi * train_x) + 0.05 * torch.randn_like(train_x)
+    model = SingleTaskGP(train_x, train_y)
+    mll = ExactMarginalLogLikelihood(model.likelihood, model)
+    fit_gpytorch_mll(mll)
+
+    pool_x = torch.linspace(0.0, 1.0, 24, dtype=torch.float64).unsqueeze(-1)
+    with torch.no_grad():
+        posterior = model.posterior(pool_x)
+        cal_y = torch.sin(2.0 * torch.pi * pool_x).squeeze(-1).numpy()
+
+    sel = BoTorchConformalSelector(q=0.2, cal_fraction=0.5, rng=42)
+    sp = sel.split_batch(24)
+    res = sel.select_posterior(posterior, sp, cal_labels=cal_y[sp.cal_index], threshold=0.0, capacity=4)
+    assert res.selected_index.size <= 4
+    assert set(res.selected_index.tolist()).issubset(set(sp.test_index.tolist()))
+
+
+def test_torch_real_dependency_integration() -> None:
+    torch = pytest.importorskip("torch")
+    from confloop.adapters.torch import torch_ensemble_guard, torch_mondrian_intervals
+
+    guard = GuardBandDeferral(-5.0, 5.0, u_ref=0.1, propagate_u_ref=True, min_tur=2.0)
+    ens_f32 = torch.tensor([[-0.5, 4.5], [0.5, 5.5], [-0.2, 4.8], [0.2, 5.2]], dtype=torch.float32)
+    decs_f32 = torch_ensemble_guard(guard, ens_f32, q_cal=1.5)
+    assert isinstance(decs_f32, list)
+    assert len(decs_f32) == 2
+    assert decs_f32[0].decision == "accept"
+    assert decs_f32[1].decision == "defer"
+
+    ens_bf16 = ens_f32.to(dtype=torch.bfloat16)
+    decs_bf16 = torch_ensemble_guard(guard, ens_bf16, q_cal=1.5)
+    assert isinstance(decs_bf16, list)
+    assert [d.decision for d in decs_bf16] == ["accept", "defer"]
+
+    rng = np.random.default_rng(88)
+    cal = MondrianHorizonCalibrator(n_strata=2, alpha=0.1, delta=None, min_stratum_size=20)
+    p = rng.normal(size=100)
+    s = rng.uniform(0.3, 1.0, size=100)
+    cal.fit_horizon(
+        1,
+        p,
+        p + 0.1 * rng.normal(size=100),
+        s,
+        val_pred_returns=rng.normal(size=60),
+        val_raw_spreads=rng.uniform(0.3, 1.0, size=60),
+    )
+
+    for dt in (torch.float32, torch.bfloat16):
+        tp = torch.tensor(p[:5], dtype=dt)
+        ts = torch.tensor(s[:5], dtype=dt)
+        lo_t, hi_t = torch_mondrian_intervals(cal, 1, tp, ts)
+        assert lo_t.dtype == dt
+        assert hi_t.dtype == dt
+        assert lo_t.device == tp.device
+        assert hi_t.device == tp.device
+        assert torch.all(lo_t <= hi_t)

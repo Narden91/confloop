@@ -14,9 +14,40 @@ from confloop._contracts import (
     as_finite_1d,
     as_finite_float,
     as_non_bool_int,
+    make_rng,
     reject_guarded,
     validate_probability,
 )
+
+
+def online_conformal_pvalue(
+    past_scores: ArrayLike,
+    current_score: float,
+    rng: np.random.Generator | int | None = None,
+    *,
+    tie_key: float | None = None,
+) -> float:
+    """Compute Vovk's smoothed online conformal p-value for sequential e-processes.
+
+    Given exchangeable nonconformity scores ``(s_1, ..., s_{t-1}, s_t)`` where larger values
+    indicate less conforming points, the smoothed online p-value
+    ``(|{i < t : s_i > s_t}| + tau * (|{i < t : s_i == s_t}| + 1)) / t`` with
+    ``tau ~ Unif(0, 1)`` is strictly i.i.d. ``Unif(0, 1)`` across steps ``t = 1, 2, ...``,
+    satisfying the conditional super-uniformity hypothesis required by :class:`BettingCUSUM`.
+    """
+    reject_guarded(past_scores, current_score, rng, tie_key, context="online_conformal_pvalue")
+    past = as_finite_1d(past_scores, "past_scores", allow_empty=True)
+    curr = as_finite_float(current_score, "current_score")
+    tau = (
+        float(make_rng(rng).uniform(0.0, 1.0))
+        if tie_key is None
+        else validate_probability(tie_key, "tie_key", open_low=False, open_high=False)
+    )
+    if past.size == 0:
+        return tau
+    n_gt = int(np.count_nonzero(past > curr))
+    n_eq = int(np.count_nonzero(past == curr))
+    return float((n_gt + tau * (n_eq + 1)) / (past.size + 1))
 
 
 def _normalize_kappas(kappa: float | Sequence[float]) -> tuple[float, ...]:
@@ -31,7 +62,17 @@ def _normalize_kappas(kappa: float | Sequence[float]) -> tuple[float, ...]:
 
 
 class BettingCUSUM:
-    """Anytime-valid conformal e-process martingale or Page-CUSUM e-detector."""
+    """Anytime-valid conformal e-process martingale or Page-CUSUM e-detector.
+
+    Warning
+    -------
+    Ville's anytime-valid guarantee ``P_{H0}(exists t: M_t >= 1/alpha) <= alpha`` requires
+    sequentially super-uniform p-values conditional on past observations ``F_{t-1}`` (such as
+    smoothed online/transductive p-values from :func:`online_conformal_pvalue`). Do **not**
+    feed p-values computed against a fixed split-conformal calibration set into
+    ``BettingCUSUM``: shared calibration-set dependence introduces persistent cross-step
+    correlation and can inflate false-alarm rates above ``alpha``.
+    """
 
     def __init__(
         self,
@@ -598,5 +639,6 @@ __all__ = [
     "ConformalCascadeGate",
     "GuardBandDeferral",
     "GuardDecision",
+    "online_conformal_pvalue",
     "welch_satterthwaite_df",
 ]

@@ -482,6 +482,13 @@ def test_weighted_conformal_quantile_uniform_and_chunked_parity() -> None:
     q_2d = np.asarray(weighted_conformal_quantile(s1d[:, None], w_big, alpha=0.10))[:, 0]
     np.testing.assert_array_equal(q_1d, q_2d)
 
+    # Exponential decay weights default to test_weight=1.0 (Barber et al., 2023)
+    decay_w = 0.99 ** np.arange(50, 0, -1, dtype=np.float64)
+    decay_s = np.linspace(0.0, 10.0, 50)
+    assert float(weighted_conformal_quantile(decay_s, decay_w, alpha=0.10)) == pytest.approx(
+        float(weighted_conformal_quantile(decay_s, decay_w, alpha=0.10, test_weight=1.0))
+    )
+
     with pytest.raises(LeakageError):
         weighted_conformal_quantile(GuardedLabels(scores), weights, alpha=0.20)
 
@@ -502,9 +509,9 @@ def test_weighted_conformal_quantile_scale_and_weight_invariance(
 ) -> None:
     rng = np.random.default_rng(seed)
     weights = rng.uniform(0.1, 5.0, size=scores.size)
-    q_base = float(weighted_conformal_quantile(scores, weights, alpha=0.15))
-    q_scaled_s = float(weighted_conformal_quantile(scores * scale, weights, alpha=0.15))
-    q_scaled_w = float(weighted_conformal_quantile(scores, weights * w_scale, alpha=0.15))
+    q_base = float(weighted_conformal_quantile(scores, weights, alpha=0.15, test_weight=1.0))
+    q_scaled_s = float(weighted_conformal_quantile(scores * scale, weights, alpha=0.15, test_weight=1.0))
+    q_scaled_w = float(weighted_conformal_quantile(scores, weights * w_scale, alpha=0.15, test_weight=w_scale))
 
     if math.isinf(q_base):
         assert math.isinf(q_scaled_s)
@@ -512,3 +519,73 @@ def test_weighted_conformal_quantile_scale_and_weight_invariance(
     else:
         assert q_scaled_s == pytest.approx(scale * q_base, rel=1e-12, abs=1e-12)
         assert q_scaled_w == pytest.approx(q_base, rel=1e-12, abs=1e-12)
+
+
+def _reference_barber2023_weighted_quantile(
+    scores: np.ndarray,
+    weights: np.ndarray,
+    alpha: float,
+    *,
+    cap_at_max: bool = False,
+) -> float:
+    """Independent reference implementation of Barber et al. (2023) Eq. (2) with w_{n+1} = 1."""
+    s = np.asarray(scores, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    order = np.argsort(s, kind="mergesort")
+    s_sorted = s[order]
+    w_sorted = w[order]
+    norm_weights = w_sorted / (float(np.sum(w_sorted)) + 1.0)
+    cdf = np.cumsum(norm_weights)
+    target = 1.0 - alpha - 1e-12
+    hits = np.flatnonzero(cdf >= target)
+    if hits.size == 0:
+        return float(s_sorted[-1]) if cap_at_max else math.inf
+    return float(s_sorted[int(hits[0])])
+
+
+def test_weighted_conformal_quantile_barber2023_reference_parity() -> None:
+    """Default test_weight=None matches Barber et al. (2023) Eq. (2) (w_{n+1}=1) exactly."""
+    rng = np.random.default_rng(202305)
+    alpha = 0.10
+    n = 60
+    scores_1d = rng.uniform(0.0, 15.0, size=n)
+
+    # 1) Uniform weights, 2) exponential decay (rho=0.99), 3) heterogeneous weights with zeros
+    w_uniform = np.ones(n, dtype=np.float64)
+    w_decay = 0.99 ** np.arange(n, 0, -1, dtype=np.float64)
+    w_hetero = rng.uniform(0.0, 3.0, size=n)
+    w_hetero[::10] = 0.0
+
+    for label, w_vec in (("uniform", w_uniform), ("decay_0.99", w_decay), ("hetero", w_hetero)):
+        got = float(weighted_conformal_quantile(scores_1d, w_vec, alpha))
+        ref = _reference_barber2023_weighted_quantile(scores_1d, w_vec, alpha)
+        assert got == pytest.approx(ref, rel=0.0, abs=0.0), label
+
+    # 4) Batched (T, n) queries on both 1D and 2D (n, C) score matrices
+    w_batch = np.vstack([w_uniform, w_decay, w_hetero])
+    got_batch_1d = np.asarray(weighted_conformal_quantile(scores_1d, w_batch, alpha))
+    ref_batch_1d = np.array(
+        [_reference_barber2023_weighted_quantile(scores_1d, w_batch[t], alpha) for t in range(3)],
+        dtype=np.float64,
+    )
+    np.testing.assert_array_equal(got_batch_1d, ref_batch_1d)
+
+    scores_2d = np.column_stack([scores_1d, scores_1d * 2.5 + 1.0])
+    got_batch_2d = np.asarray(weighted_conformal_quantile(scores_2d, w_batch, alpha))
+    assert got_batch_2d.shape == (3, 2)
+    for t in range(3):
+        for c in range(2):
+            ref_tc = _reference_barber2023_weighted_quantile(scores_2d[:, c], w_batch[t], alpha)
+            assert got_batch_2d[t, c] == pytest.approx(ref_tc, rel=0.0, abs=0.0)
+
+    # 5) Small calibration weight mass -> +inf by default, max(scores) when cap_at_max=True
+    small_w = np.full(5, 0.2)  # sum(w) = 1.0 -> sum(w)/(sum(w)+1) = 0.5 < 0.9
+    small_s = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    got_inf = float(weighted_conformal_quantile(small_s, small_w, alpha))
+    ref_inf = _reference_barber2023_weighted_quantile(small_s, small_w, alpha, cap_at_max=False)
+    assert math.isinf(got_inf)
+    assert math.isinf(ref_inf)
+    got_cap = float(weighted_conformal_quantile(small_s, small_w, alpha, cap_at_max=True))
+    ref_cap = _reference_barber2023_weighted_quantile(small_s, small_w, alpha, cap_at_max=True)
+    assert got_cap == pytest.approx(ref_cap, rel=0.0, abs=0.0)
+    assert got_cap == pytest.approx(5.0)

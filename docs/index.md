@@ -21,7 +21,7 @@ Standard split-conformal prediction relies on passive, exchangeable samples. Clo
 | Calibrate per-horizon intervals across regimes with finite-sample PAC bounds | `MondrianHorizonCalibrator` (symmetric or `signed_residuals=True`) | `confloop.mondrian` | [Operators](operators.md#2-mondrian-horizon-calibration-confloopmondrian) |
 | Track intervals on periodic series with feedback delay `K` | `DelayBlockTracker` (`Phase-ACI+`, `datetime64[ns]`, `max_pending`) | `confloop.tracking` | [Operators](operators.md#3-delayed-feedback-tracking-conflooptracking) |
 | Choose calendar granularity or check clock confounding | `CalSelectPlus` (single/multi-fold CV), `MatchedClockControls` | `confloop.tracking` | [Operators](operators.md#3-delayed-feedback-tracking-conflooptracking) |
-| Detect shift under optional stopping and route to fast/backup/human tiers | `BettingCUSUM`, `GuardBandDeferral`, `ConformalCascadeGate`, `welch_satterthwaite_df` | `confloop.cascade` | [Operators](operators.md#4-shift-detection-and-deferral-confloopcascade) |
+| Detect shift under optional stopping and route to fast/backup/human tiers | `online_conformal_pvalue`, `BettingCUSUM`, `GuardBandDeferral`, `ConformalCascadeGate`, `welch_satterthwaite_df` | `confloop.cascade` | [Operators](operators.md#4-shift-detection-and-deferral-confloopcascade) |
 | Integrate lazily with `pyribs`, `BoTorch`, `scikit-learn`, or `PyTorch` | `ConformalRibsSelector`, `BoTorchConformalSelector`, `ConformalSklearnRegressor`, `torch_ensemble_guard` | `confloop.adapters` | [Architecture](architecture.md#optional-adapters-and-isolation) |
 | Evaluate coverage, interval sharpness, subgroup parity, FDR/FCR, AURC, or block bootstrap CIs | Metric functions & anti-leakage contracts | `confloop.metrics`, `confloop.contracts` | [Metrics & Contracts](metrics-and-contracts.md) |
 
@@ -32,3 +32,4 @@ Standard split-conformal prediction relies on passive, exchangeable samples. Clo
 - [**Validity Boundaries**](validity.md) — Exact vs. PAC vs. anytime-valid vs. asymptotic guarantees, required assumptions, negative controls, and JCGM 101/106 rules.
 - [**Metrics & Anti-Leakage Contracts**](metrics-and-contracts.md) — Diagnostic metrics and runtime guards for unit isolation, causal timestamps, guarded labels, and RNG streams.
 - [**API Reference**](api-reference.md) — Full listing of public classes, dataclasses, functions, parameters, return types, and exceptions.
+- [**Contributing**](../CONTRIBUTING.md) — Local environment setup, quality checks, core LOC budget, and optional adapter testing.

@@ -117,7 +117,11 @@ def weighted_conformal_quantile(
     test_weight: ArrayLike | float | None = None,
     cap_at_max: bool = False,
 ) -> FloatArray | float:
-    """Compute exact weighted split-conformal quantile (Barber et al., 2023)."""
+    """Compute exact weighted split-conformal quantile (Barber et al., 2023).
+
+    When ``test_weight`` is ``None``, defaults to ``1.0`` (the standard Barber et al., 2023
+    test-point weight ``w_{n+1} = 1`` for calibration weights ``w_i in [0, 1]``).
+    """
     reject_guarded(scores, weights, alpha, test_weight, context="weighted_conformal_quantile")
     alpha_f = validate_probability(alpha, "alpha")
     s_arr = np.asarray(scores, dtype=np.float64)
@@ -134,7 +138,7 @@ def weighted_conformal_quantile(
     if np.any(sum_w <= 0.0):
         raise ValueError("Each query must have strictly positive calibration weight sum.")
     if test_weight is None:
-        tw = np.einsum("ij,ij->i", w, w) / sum_w
+        tw = np.ones(nq, dtype=np.float64)
     elif isinstance(test_weight, bool):
         raise ValueError("test_weight must be numeric, not bool.")
     else:

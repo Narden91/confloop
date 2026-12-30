@@ -133,7 +133,8 @@ def test_mondrian_properties_predict_interval_and_table_roundtrip(n_cal: int, se
     y = pred + rng.normal(0.0, 0.5, size=n_cal) * spread
 
     cal = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
-    tbl = cal.fit_horizon(1, pred, y, spread)
+    with pytest.warns(UserWarning, match="val_pred_returns"):
+        tbl = cal.fit_horizon(1, pred, y, spread)
 
     test_p = rng.normal(0.0, 2.0, size=30)
     test_s = rng.uniform(0.1, 2.0, size=30)
@@ -247,11 +248,14 @@ def test_mondrian_cal_val_only_scale_and_edge_fitting() -> None:
 
 def test_mondrian_table_to_dict_from_dict_roundtrip_and_schema_version() -> None:
     rng = np.random.default_rng(55)
-    n_cal = 240
+    n_cal, n_val = 240, 80
     pred = rng.normal(size=n_cal)
     u1 = rng.uniform(0.2, 1.0, size=n_cal)
     u2 = rng.uniform(0.5, 2.0, size=n_cal)
     y = pred + rng.normal(scale=0.5, size=n_cal)
+    val_pred = rng.normal(size=n_val)
+    val_u1 = rng.uniform(0.2, 1.0, size=n_val)
+    val_u2 = rng.uniform(0.5, 2.0, size=n_val)
 
     calibrator = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
     table = calibrator.fit_horizon(
@@ -261,6 +265,10 @@ def test_mondrian_table_to_dict_from_dict_roundtrip_and_schema_version() -> None
         u1=u1,
         u2=u2,
         unit_ids=[f"ep_{i}" for i in range(n_cal)],
+        val_pred_returns=val_pred,
+        val_u1=val_u1,
+        val_u2=val_u2,
+        val_unit_ids=[f"val_{i}" for i in range(n_val)],
     )
 
     raw_dict = table.to_dict()
@@ -303,15 +311,25 @@ def test_mondrian_table_to_dict_from_dict_roundtrip_and_schema_version() -> None
 
 def test_mondrian_asymmetric_signed_residuals_and_cqr_bounds() -> None:
     rng = np.random.default_rng(808)
-    n_cal, n_test = 600, 1000
+    n_cal, n_val, n_test = 600, 120, 1000
     pred = rng.uniform(-2.0, 2.0, size=n_cal)
     spread = np.full(n_cal, 0.5)
     # Strongly right-skewed noise: mostly small negative errors, heavy positive tail
     noise = (rng.exponential(scale=1.5, size=n_cal) - 0.3) * spread
     y = pred + noise
+    val_pred = rng.uniform(-2.0, 2.0, size=n_val)
+    val_spread = np.full(n_val, 0.5)
 
     cal = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
-    tbl = cal.fit_horizon(horizon=2, pred_returns=pred, target_returns=y, raw_spreads=spread, signed_residuals=True)
+    tbl = cal.fit_horizon(
+        horizon=2,
+        pred_returns=pred,
+        target_returns=y,
+        raw_spreads=spread,
+        val_pred_returns=val_pred,
+        val_raw_spreads=val_spread,
+        signed_residuals=True,
+    )
     assert tbl.asymmetric is True
     assert tbl.scales_lower is not None
     assert tbl.scales_upper is not None
@@ -343,16 +361,40 @@ def test_mondrian_asymmetric_signed_residuals_and_cqr_bounds() -> None:
 
 def test_mondrian_calibrator_to_dict_from_dict_roundtrip() -> None:
     rng = np.random.default_rng(909)
-    n_cal = 240
+    n_cal, n_val = 240, 80
     pred = rng.normal(size=n_cal)
     u1 = rng.uniform(0.3, 1.2, size=n_cal)
     u2 = rng.uniform(1.0, 4.0, size=n_cal)
     y = pred + rng.normal(scale=0.6, size=n_cal)
+    val_pred = rng.normal(size=n_val)
+    val_u1 = rng.uniform(0.3, 1.2, size=n_val)
+    val_u2 = rng.uniform(1.0, 4.0, size=n_val)
 
     cal = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
     cal.fit_uncertainty_scales(u1, u2, unit_ids=[f"sc_{i}" for i in range(n_cal)])
-    cal.fit_horizon(1, pred, y, u1=u1, u2=u2, unit_ids=[f"h1_{i}" for i in range(n_cal)])
-    cal.fit_horizon(4, pred, y, raw_spreads=np.ones(n_cal), signed_residuals=True, unit_ids=[f"h4_{i}" for i in range(n_cal)])
+    cal.fit_horizon(
+        1,
+        pred,
+        y,
+        u1=u1,
+        u2=u2,
+        unit_ids=[f"h1_{i}" for i in range(n_cal)],
+        val_pred_returns=val_pred,
+        val_u1=val_u1,
+        val_u2=val_u2,
+        val_unit_ids=[f"val_h1_{i}" for i in range(n_val)],
+    )
+    cal.fit_horizon(
+        4,
+        pred,
+        y,
+        raw_spreads=np.ones(n_cal),
+        signed_residuals=True,
+        unit_ids=[f"h4_{i}" for i in range(n_cal)],
+        val_pred_returns=val_pred,
+        val_raw_spreads=np.ones(n_val),
+        val_unit_ids=[f"val_h4_{i}" for i in range(n_val)],
+    )
 
     # Default omits unit IDs
     anon_dict = cal.to_dict()
@@ -377,14 +419,24 @@ def test_mondrian_calibrator_to_dict_from_dict_roundtrip() -> None:
     # include_unit_ids=True preserves frozensets and scale unit tracking
     full_dict = cal.to_dict(include_unit_ids=True)
     restored_full = MondrianHorizonCalibrator.from_dict(json.loads(json.dumps(full_dict)))
-    assert restored_full.fitted_unit_ids_[1] == frozenset(f"h1_{i}" for i in range(n_cal))
+    expected_h1_ids = {f"h1_{i}" for i in range(n_cal)} | {f"val_h1_{i}" for i in range(n_val)}
+    assert restored_full.fitted_unit_ids_[1] == frozenset(expected_h1_ids)
     assert "sc_0" in restored_full._seen_scale_units
     with pytest.raises(ValueError, match="Overlapping"):
         restored_full.predict_interval(1, test_p, test_s, unit_ids=["h1_0", "t1", "t2"])
 
     # Non-JSON-primitive unit IDs raise TypeError when include_unit_ids=True
     cal_tuple = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
-    cal_tuple.fit_horizon(1, pred, y, np.ones(n_cal), unit_ids=[("ep", i) for i in range(n_cal)])
+    cal_tuple.fit_horizon(
+        1,
+        pred,
+        y,
+        np.ones(n_cal),
+        unit_ids=[("ep", i) for i in range(n_cal)],
+        val_pred_returns=val_pred,
+        val_raw_spreads=np.ones(n_val),
+        val_unit_ids=[("val", i) for i in range(n_val)],
+    )
     with pytest.raises(TypeError, match="JSON primitives"):
         cal_tuple.to_dict(include_unit_ids=True)
 
@@ -433,7 +485,20 @@ def test_mondrian_duplicate_overlapping_guarded_and_readonly_inputs() -> None:
         )
 
     # Valid fit on read-only arrays then overlapping test unit_ids
-    calibrator.fit_horizon(1, pred, y, spread, unit_ids=cal_ids)
+    val_pred_ro = rng.normal(size=80)
+    val_spread_ro = np.ones(80)
+    val_pred_ro.setflags(write=False)
+    val_spread_ro.setflags(write=False)
+    calibrator.fit_horizon(
+        1,
+        pred,
+        y,
+        spread,
+        unit_ids=cal_ids,
+        val_pred_returns=val_pred_ro,
+        val_raw_spreads=val_spread_ro,
+        val_unit_ids=[f"val_{i}" for i in range(80)],
+    )
     with pytest.raises(ValueError, match="Overlapping"):
         calibrator.scale(1, pred[:5], spread[:5], unit_ids=["u_1", "t1", "t2", "t3", "t4"])
     with pytest.raises(ValueError, match="Overlapping"):
@@ -459,7 +524,8 @@ def test_mondrian_table_from_dict_rejects_malformed_schema() -> None:
     spread = np.ones(120)
     y = pred + 0.3 * rng.normal(size=120)
     cal = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
-    base = cal.fit_horizon(1, pred, y, spread, signed_residuals=True).to_dict()
+    with pytest.warns(UserWarning, match="val_pred_returns"):
+        base = cal.fit_horizon(1, pred, y, spread, signed_residuals=True).to_dict()
 
     for key, bad_val in (
         ("horizon", 0),
@@ -493,8 +559,19 @@ def test_mondrian_single_sort_scales_match_direct_quantiles(
     y = pred + (rng.exponential(scale=1.0, size=n_cal) - 0.5) * spread
 
     alpha, delta = 0.10, (0.10 if use_pac else None)
+    val_pred = rng.normal(size=100)
+    val_spread = rng.uniform(0.2, 1.0, size=100)
     cal = MondrianHorizonCalibrator(n_strata=3, alpha=alpha, delta=delta, min_stratum_size=40)
-    tbl = cal.fit_horizon(1, pred, y, spread, use_pac=use_pac, signed_residuals=signed_residuals)
+    tbl = cal.fit_horizon(
+        1,
+        pred,
+        y,
+        spread,
+        val_pred_returns=val_pred,
+        val_raw_spreads=val_spread,
+        use_pac=use_pac,
+        signed_residuals=signed_residuals,
+    )
     assert tbl.cal_scores is not None
 
     if signed_residuals:
@@ -521,3 +598,74 @@ def test_mondrian_single_sort_scales_match_direct_quantiles(
                 k = math.ceil((sg.size + 1) * (1.0 - alpha))
                 ref = math.inf if k > sg.size else float(np.sort(sg)[k - 1])
             assert tbl.scales[g_idx] == ref
+
+
+@pytest.mark.parametrize("use_pac", [False, True])
+def test_mondrian_signed_residuals_rejects_alpha_ge_half(use_pac: bool) -> None:
+    rng = np.random.default_rng(5150)
+    pred = rng.normal(size=160)
+    spread = np.ones(160)
+    y = pred + 0.3 * rng.normal(size=160)
+    val_pred = rng.normal(size=60)
+    val_spread = np.ones(60)
+    delta = 0.10 if use_pac else None
+
+    for bad_alpha in (0.5, 0.6):
+        cal_bad = MondrianHorizonCalibrator(n_strata=2, alpha=bad_alpha, delta=delta, min_stratum_size=30)
+        with pytest.raises(ValueError, match="signed_residuals=True"):
+            cal_bad.fit_horizon(
+                1,
+                pred,
+                y,
+                spread,
+                val_pred_returns=val_pred,
+                val_raw_spreads=val_spread,
+                use_pac=use_pac,
+                signed_residuals=True,
+            )
+
+    cal_ok = MondrianHorizonCalibrator(n_strata=2, alpha=0.49, delta=delta, min_stratum_size=30)
+    tbl_ok = cal_ok.fit_horizon(
+        1,
+        pred,
+        y,
+        spread,
+        val_pred_returns=val_pred,
+        val_raw_spreads=val_spread,
+        use_pac=use_pac,
+        signed_residuals=True,
+    )
+    assert tbl_ok.asymmetric is True
+
+
+def test_mondrian_warns_on_dcal_edge_fallback() -> None:
+    rng = np.random.default_rng(6161)
+    pred = rng.normal(size=160)
+    spread = np.ones(160)
+    y = pred + 0.3 * rng.normal(size=160)
+
+    # Validation split far in one tail causes val_edges to leave a bin below min_stratum_size -> D_cal fallback
+    cal_val_fb = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
+    with pytest.warns(UserWarning, match="bin_edges"):
+        tbl_val_fb = cal_val_fb.fit_horizon(
+            1,
+            pred,
+            y,
+            spread,
+            val_pred_returns=np.full(60, 100.0),
+            val_raw_spreads=np.ones(60),
+        )
+    assert tbl_val_fb.num_strata == 3
+
+    # Explicit bin_edges leaving outer bins empty also triggers D_cal fallback and UserWarning
+    cal_edge_fb = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
+    with pytest.warns(UserWarning, match="bin_edges"):
+        tbl_edge_fb = cal_edge_fb.fit_horizon(
+            1,
+            pred,
+            y,
+            spread,
+            bin_edges=np.array([-100.0, 100.0]),
+            spread_floor=0.1,
+        )
+    assert tbl_edge_fb.num_strata == 3

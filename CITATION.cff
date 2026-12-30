@@ -1,16 +1,16 @@
 cff-version: 1.2.0
 message: "If you use confloop in your research, please cite it using the metadata below."
 title: "confloop: Closed-Loop Conformal Prediction in Python"
-version: "0.5.0"
-date-released: "2026-12-28"
-doi: "10.5281/zenodo.25715828"
+version: "0.5.1"
+date-released: "2026-12-30"
+doi: "10.5281/zenodo.25715827"
 identifiers:
   - type: doi
-    value: "10.5281/zenodo.25715828"
-    description: "Zenodo archive for confloop v0.5.0"
-  - type: doi
     value: "10.5281/zenodo.25715827"
-    description: "Zenodo concept DOI (all versions)"
+    description: "Concept DOI (all versions; resolves to latest release)"
+  - type: doi
+    value: "10.5281/zenodo.25715828"
+    description: "Version 0.5.0 DOI (archived 0.5.0 release)"
 license: "MIT"
 repository-code: "https://github.com/Narden91/confloop"
 authors:

@@ -209,6 +209,12 @@ def test_isolated_rng_streams_determinism_and_independence(seed: int) -> None:
     assert not np.array_equal(cal_2, s2.diagnostics.random(16))
 
 
+def test_isolated_rng_streams_rejects_bool_and_negative_seed() -> None:
+    for bad_seed in (True, False, -1):
+        with pytest.raises((ValueError, TypeError)):
+            IsolatedRNGStreams.from_seed(bad_seed)
+
+
 @given(deltas=st.lists(st.integers(min_value=1, max_value=10_000), min_size=2, max_size=20))
 @settings(max_examples=30, deadline=None)
 def test_chronological_timestamps_datetime64_property(deltas: list[int]) -> None:

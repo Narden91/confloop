@@ -67,7 +67,7 @@ Closed-loop experiments are vulnerable to subtle leakage between training, calib
 
 ### 1. Disjoint Unit / Episode IDs
 - `BatchConformalSelector.split_batch(..., unit_ids=...)` tracks seen unit IDs across rounds (read via `seen_units` and clearable with `reset_seen_units()`) and raises `ValueError` on duplicate or previously seen IDs unless `allow_duplicate_units=True`.
-- `MondrianHorizonCalibrator.fit_horizon`, `scale`, `predict_interval`, and `stratum_coverage` raise `ValueError` if unit IDs duplicate within a split or overlap between calibration, validation, and test splits (unless explicitly overridden). `ConformalSklearnRegressor.fit` splits by unique unit groups when `allow_duplicate_units=True` so repeated observations of one unit never cross train and calibration splits.
+- `MondrianHorizonCalibrator.fit_horizon`, `scale`, `predict_interval`, and `stratum_coverage` raise `ValueError` if unit IDs duplicate within a split or overlap between calibration, validation, and test splits (unless explicitly overridden). `ConformalSklearnRegressor.fit` splits by unique unit groups when `allow_duplicate_units=True` and uses a 3-way split (`train / spread_val / cal`) when `fit_spread_estimator=True` so repeated observations of one unit never cross splits and spread models never fit in-sample residuals.
 
 ### 2. Chronological & No-Lookahead Timestamps
 - `DelayBlockTracker.fit_scale`, `calibrate`, `track`, `CalSelectPlus.fit`, and `MatchedClockControls.fit` verify strictly increasing timestamps when `timestamps` are provided. For `np.datetime64` inputs, `confloop` compares exact `int64` nanoseconds (`datetime64[ns]`), rejecting `NaT` and preserving `1 ns` resolution at 2026+ epochs without `float64` precision loss.
@@ -81,7 +81,7 @@ Closed-loop experiments are vulnerable to subtle leakage between training, calib
 - Read-only functions in `confloop.metrics` unwrap `GuardedLabels` cleanly via `reveal_for_metrics()` without mutating the underlying read-only buffer.
 
 ### 4. Isolated RNG Streams (`IsolatedRNGStreams`)
-- `IsolatedRNGStreams.from_seed(seed)` spawns three independent `PCG64` generators (`optimizer`, `calibrator`, `diagnostics`) from `np.random.SeedSequence(seed).spawn(3)`.
+- `IsolatedRNGStreams.from_seed(seed)` validates that `seed` is a non-boolean non-negative integer and spawns three independent `PCG64` generators (`optimizer`, `calibrator`, `diagnostics`) from `np.random.SeedSequence(seed).spawn(3)`.
 - Drawing bootstrap resamples on `streams.diagnostics` never shifts random numbers consumed by `streams.optimizer` or `streams.calibrator`.
 
 ### Contract Enforcement Example

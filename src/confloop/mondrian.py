@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -388,7 +389,7 @@ class MondrianHorizonCalibrator:
 
     def _resolve_strata(
         self, preds: FloatArray, val_preds: FloatArray | None, bin_edges: ArrayLike | None
-    ) -> tuple[int, FloatArray, list[NDArray[np.intp]]]:
+    ) -> tuple[int, FloatArray, list[NDArray[np.intp]], bool]:
         m = preds.size
         if bin_edges is not None:
             edges: FloatArray = np.asarray(bin_edges, dtype=np.float64).reshape(-1)
@@ -404,15 +405,16 @@ class MondrianHorizonCalibrator:
                 num_strata = self._select_stratum_count(m)
                 groups = list(np.array_split(np.argsort(preds, kind="mergesort"), num_strata))
                 edges = np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64)
-            return num_strata, edges, groups
+                return num_strata, edges, groups, num_strata > 1
+            return num_strata, edges, groups, False
         num_strata = self._select_stratum_count(m)
         if val_preds is not None and num_strata > 1:
             val_edges = np.quantile(val_preds, np.linspace(0.0, 1.0, num_strata + 1)[1:-1]).astype(np.float64)
             val_groups = [np.flatnonzero(np.searchsorted(val_edges, preds, side="left") == g) for g in range(num_strata)]
             if all(g.size >= self.min_stratum_size for g in val_groups):
-                return num_strata, val_edges, val_groups
+                return num_strata, val_edges, val_groups, False
         groups = list(np.array_split(np.argsort(preds, kind="mergesort"), num_strata))
-        return num_strata, np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64), groups
+        return num_strata, np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64), groups, num_strata > 1
 
     def _fit_stratum_scales(
         self,
@@ -500,6 +502,10 @@ class MondrianHorizonCalibrator:
             context="fit_horizon",
         )
         h_int = as_non_bool_int(horizon, "horizon", minimum=1)
+        if signed_residuals and self.alpha >= 0.5:
+            raise ValueError(
+                f"signed_residuals=True requires alpha < 0.5 to prevent inverted intervals; got alpha={self.alpha!r}."
+            )
         if use_pac is True and self.delta is None:
             raise ValueError("use_pac=True requires delta to be set (not None).")
         apply_pac = (self.delta is not None) if use_pac is None else bool(use_pac)
@@ -542,7 +548,23 @@ class MondrianHorizonCalibrator:
             )
 
         eff_spreads = np.maximum(spreads, resolved_floor)
-        num_strata, edges, groups = self._resolve_strata(preds, val_preds, bin_edges)
+        num_strata, edges, groups, edges_fitted_on_cal = self._resolve_strata(preds, val_preds, bin_edges)
+
+        cal_fitted_aux: list[str] = []
+        if edges_fitted_on_cal:
+            cal_fitted_aux.append("bin_edges")
+        if spread_floor is None and val_sp is None:
+            cal_fitted_aux.append("spread_floor")
+        if u1 is not None and val_u1 is None:
+            cal_fitted_aux.append("u1/u2 scales")
+        if cal_fitted_aux:
+            warnings.warn(
+                f"MondrianHorizonCalibrator.fit_horizon fitted {', '.join(cal_fitted_aux)} on the "
+                "calibration split; exact finite-sample PAC exchangeability requires separate "
+                "val_pred_returns/val_raw_spreads (or explicit bin_edges/spread_floor).",
+                UserWarning,
+                stacklevel=2,
+            )
 
         residuals_for_scores = (
             (targets - preds) / eff_spreads if signed_residuals else np.abs(preds - targets) / eff_spreads

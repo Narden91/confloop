@@ -426,13 +426,40 @@ def test_bh_fcr_intervals_fcr_control_and_validation() -> None:
     assert np.all(lo_inf == -np.inf)
     assert np.all(hi_inf == np.inf)
 
-    # Exact finite quantile check: sel=2, n_test=4, q=0.2 -> alpha_fcr=0.1, m=10 -> ceil(11*0.9)=10 -> q=1.0
-    lo_fin, hi_fin = bh_fcr_intervals(cal_res, means, scales, np.array([1, 2]), n_test=4, q=0.2)
+    # Exact finite quantile check (independent_simple): sel=2, n_test=4, q=0.2 -> alpha_fcr=0.1, m=10 -> ceil(11*0.9)=10 -> q=1.0
+    lo_fin, hi_fin = bh_fcr_intervals(
+        cal_res, means, scales, np.array([1, 2]), n_test=4, q=0.2, dependence="independent_simple"
+    )
     np.testing.assert_allclose(lo_fin, np.array([2.0 - 2.0, 3.0 - 0.5]))
     np.testing.assert_allclose(hi_fin, np.array([2.0 + 2.0, 3.0 + 0.5]))
 
-    # Edge: alpha_fcr == 1.0 -> k == 0 -> zero width
-    lo_zero, hi_zero = bh_fcr_intervals(cal_res, means, scales, np.array([0, 1]), n_test=2, q=1.0)
+    # Default dependence="by_harmonic" divides q by H_4 = 25/12 -> alpha_fcr = 0.048 -> ceil(11*0.952)=11 > 10 -> inf
+    lo_by, hi_by = bh_fcr_intervals(cal_res, means, scales, np.array([1, 2]), n_test=4, q=0.2)
+    lo_by_exp, hi_by_exp = bh_fcr_intervals(
+        cal_res, means, scales, np.array([1, 2]), n_test=4, q=0.2, dependence="by_harmonic"
+    )
+    assert np.array_equal(lo_by, lo_by_exp)
+    assert np.array_equal(hi_by, hi_by_exp)
+    assert np.all(lo_by == -np.inf)
+    assert np.all(hi_by == np.inf)
+
+    # Finite comparison: both finite at m=45, by_harmonic gives strictly wider intervals than independent_simple
+    cal_45 = np.linspace(0.1, 4.5, 45)
+    lo_h, hi_h = bh_fcr_intervals(cal_45, means, scales, np.array([1, 2]), n_test=4, q=0.2, dependence="by_harmonic")
+    lo_i, hi_i = bh_fcr_intervals(
+        cal_45, means, scales, np.array([1, 2]), n_test=4, q=0.2, dependence="independent_simple"
+    )
+    assert np.all(np.isfinite(lo_h))
+    assert np.all(np.isfinite(hi_h))
+    assert np.all((hi_h - lo_h) > (hi_i - lo_i))
+
+    with pytest.raises(ValueError, match="dependence"):
+        bh_fcr_intervals(cal_res, means, scales, np.array([1]), n_test=4, q=0.2, dependence="bad")  # type: ignore[arg-type]
+
+    # Edge: alpha_fcr == 1.0 under independent_simple -> k == 0 -> zero width
+    lo_zero, hi_zero = bh_fcr_intervals(
+        cal_res, means, scales, np.array([0, 1]), n_test=2, q=1.0, dependence="independent_simple"
+    )
     np.testing.assert_allclose(lo_zero, means[[0, 1]])
     np.testing.assert_allclose(hi_zero, means[[0, 1]])
 
@@ -448,10 +475,11 @@ def test_bh_fcr_intervals_fcr_control_and_validation() -> None:
     with pytest.raises(LeakageError):
         bh_fcr_intervals(GuardedLabels(cal_res), means, scales, np.array([0]), n_test=4, q=0.2)
 
-    # Empirical FCR <= q simulation using an independent residual calibration split
+    # Empirical FCR <= q simulation (Bao et al., 2024 / BY 2005) using independent calibration split
     rng = np.random.default_rng(9876)
     q = 0.20
-    fcrs: list[float] = []
+    fcrs_by: list[float] = []
+    fcrs_indep: list[float] = []
     for _ in range(300):
         n_pool = 40
         is_good = rng.random(n_pool) < 0.5
@@ -474,14 +502,26 @@ def test_bh_fcr_intervals_fcr_control_and_validation() -> None:
         y_fresh = rng.normal(size=60)
         mu_fresh = y_fresh + 0.3 * rng.normal(size=60)
         fresh_res = np.abs(y_fresh - mu_fresh) / 0.3
-        lo_s, hi_s = bh_fcr_intervals(
+        lo_by_s, hi_by_s = bh_fcr_intervals(
             fresh_res, mu, sc, res.selected_index, n_test=int(sp.test_index.size), q=q
         )
+        lo_in_s, hi_in_s = bh_fcr_intervals(
+            fresh_res,
+            mu,
+            sc,
+            res.selected_index,
+            n_test=int(sp.test_index.size),
+            q=q,
+            dependence="independent_simple",
+        )
         if res.selected_index.size == 0:
-            fcrs.append(0.0)
+            fcrs_by.append(0.0)
+            fcrs_indep.append(0.0)
         else:
             y_sel = y[res.selected_index]
-            fcrs.append(float(np.mean((y_sel < lo_s) | (y_sel > hi_s))))
+            fcrs_by.append(float(np.mean((y_sel < lo_by_s) | (y_sel > hi_by_s))))
+            fcrs_indep.append(float(np.mean((y_sel < lo_in_s) | (y_sel > hi_in_s))))
 
-    assert float(np.mean(fcrs)) <= q
+    assert float(np.mean(fcrs_by)) <= q
+    assert float(np.mean(fcrs_indep)) <= q
 

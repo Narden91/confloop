@@ -35,7 +35,49 @@ jobs:
         run: mypy --strict src/confloop
 
       - name: Run tests
-        run: pytest -q
+        run: pytest -W error -rs --cov=confloop --cov-report=term-missing --cov-fail-under=90
+
+  adapters-real-deps:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package with real adapter extras (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[qd,bo,sk,torch,dev]"
+
+      - name: Verify real adapter imports and CPU-only torch
+        run: python -c "import ribs, sklearn, botorch, gpytorch, torch; assert not torch.cuda.is_available()"
+
+      - name: Run full test suite with coverage and strict warnings
+        run: pytest -W error -rs --cov=confloop --cov-report=term-missing --cov-fail-under=90
+
+      - name: Run adapter tests with zero skips allowed
+        run: |
+          python - <<'PY'
+          import subprocess
+          import xml.etree.ElementTree as ET
+
+          proc = subprocess.run(
+              ["pytest", "-W", "error", "-rs", "--junitxml=/tmp/adapters_junit.xml", "tests/test_adapters.py"],
+              text=True,
+          )
+          if proc.returncode != 0:
+              raise SystemExit(proc.returncode)
+          root = ET.parse("/tmp/adapters_junit.xml").getroot()
+          skipped = sum(int(suite.attrib.get("skipped", 0)) for suite in root.iter("testsuite"))
+          tests = sum(int(suite.attrib.get("tests", 0)) for suite in root.iter("testsuite"))
+          assert tests > 0, "Expected tests in tests/test_adapters.py"
+          assert skipped == 0, f"Expected 0 skipped tests in tests/test_adapters.py, got {skipped}"
+          print(f"Verified {tests} adapter tests with 0 skipped.")
+          PY
 
   build-and-smoke:
     runs-on: ubuntu-latest
@@ -80,7 +122,7 @@ jobs:
           /tmp/confloop_smoke_venv/bin/python -m pip install --upgrade pip
           /tmp/confloop_smoke_venv/bin/pip install dist/*.whl
 
-          /tmp/confloop_smoke_venv/bin/python - <<'PY'
+          /tmp/confloop_smoke_venv/bin/python -W error - <<'PY'
           import importlib.metadata
           import pathlib
           import confloop
@@ -90,7 +132,7 @@ jobs:
           assert (pathlib.Path(confloop.__file__).resolve().parent / "py.typed").is_file()
           PY
 
-          /tmp/confloop_smoke_venv/bin/python - <<'PY'
+          /tmp/confloop_smoke_venv/bin/python -W error - <<'PY'
           import ast
           import pathlib
           import subprocess
@@ -108,7 +150,7 @@ jobs:
           assert "ISOLATION_OK" in proc.stdout, proc.stdout
           PY
 
-          /tmp/confloop_smoke_venv/bin/python - <<'PY'
+          /tmp/confloop_smoke_venv/bin/python -W error - <<'PY'
           import pathlib
           import re
 

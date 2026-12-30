@@ -146,9 +146,10 @@ def test_degenerate_all_zero_residuals_and_full_ties() -> None:
     ones = np.ones(n, dtype=np.float64)
     phases = np.arange(n, dtype=np.int64) % 12
 
-    # Mondrian with all-zero predictions and all-zero targets/spreads
+    # Mondrian with all-zero predictions and all-zero targets/spreads (multi-stratum fallback warns)
     mon = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
-    tbl = mon.fit_horizon(1, zeros, zeros, zeros)
+    with pytest.warns(UserWarning, match="val_pred_returns"):
+        tbl = mon.fit_horizon(1, zeros, zeros, zeros)
     assert tbl.spread_floor >= 1e-6
     assert np.all(np.isfinite(tbl.scales))
     lo, hi = mon.predict_interval(1, zeros[:10], zeros[:10])
@@ -197,7 +198,14 @@ def test_infinite_quantile_downstream_propagation() -> None:
 
     # Mondrian predict_interval with +inf stratum quantile
     cal = MondrianHorizonCalibrator(n_strata=1, alpha=0.05, delta=0.01, min_stratum_size=4)
-    tbl = cal.fit_horizon(1, np.zeros(4), small_scores, np.ones(4))
+    tbl = cal.fit_horizon(
+        1,
+        np.zeros(4),
+        small_scores,
+        np.ones(4),
+        val_pred_returns=np.zeros(4),
+        val_raw_spreads=np.ones(4),
+    )
     assert math.isinf(tbl.scales[0])
     lo, hi = cal.predict_interval(1, np.array([1.0, -2.0]), np.array([0.5, 1.0]))
     assert np.all(lo == -math.inf)
@@ -298,8 +306,20 @@ def test_non_contiguous_fortran_and_readonly_arrays() -> None:
     assert hi_fcr.shape == (3,)
 
     # Mondrian on strided read-only arrays
-    mon = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=40)
-    mon.fit_horizon(1, base_cal, base_cal + 0.1, np.abs(base_cal) + 0.2, signed_residuals=True)
+    val_pred_ro = rng.normal(size=120)[::2]
+    val_sp_ro = (np.abs(val_pred_ro) + 0.2).copy()
+    val_pred_ro.setflags(write=False)
+    val_sp_ro.setflags(write=False)
+    mon = MondrianHorizonCalibrator(n_strata=3, alpha=0.10, delta=0.10, min_stratum_size=20)
+    mon.fit_horizon(
+        1,
+        base_cal,
+        base_cal + 0.1,
+        np.abs(base_cal) + 0.2,
+        val_pred_returns=val_pred_ro,
+        val_raw_spreads=val_sp_ro,
+        signed_residuals=True,
+    )
     lo_m, hi_m = mon.predict_interval(1, base_test, np.abs(base_test) + 0.2)
     assert lo_m.shape == (40,)
     assert np.all(lo_m <= hi_m)

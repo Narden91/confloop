@@ -17,6 +17,7 @@ confloop/
 ├── pyproject.toml              # Build config (hatchling), core deps, optional extras, tool settings
 ├── LICENSE                     # MIT License
 ├── CITATION.cff                # Machine-readable citation metadata
+├── CONTRIBUTING.md             # Contributor setup, quality checks, and architectural invariants
 ├── CHANGELOG.md                # Release history
 ├── README.md                   # Quickstart, badges, operator table, validity overview
 ├── docs/                       # User and architecture documentation
@@ -28,7 +29,7 @@ confloop/
 │   ├── selection.py            # Batch conformal selection: C-thin/C-rank, weighted p-values, BH FCR intervals
 │   ├── mondrian.py             # Episode-isolated Mondrian PAC calibrator (symmetric/asymmetric) & serialization
 │   ├── tracking.py             # Delayed Phase-ACI+, CalSelectPlus (multi-fold), MatchedClockControls, weighted quantile
-│   ├── cascade.py              # BettingCUSUM (mixture/Page-CUSUM), GuardBandDeferral, Welch-Satterthwaite, CascadeGate
+│   ├── cascade.py              # online_conformal_pvalue, BettingCUSUM, GuardBandDeferral, CascadeGate
 │   ├── metrics.py              # Read-only diagnostic metrics (circular MBB, worst-group coverage, pinball, etc.)
 │   └── adapters/               # Lazy optional adapters (loaded only on explicit submodule import/call)
 │       ├── __init__.py         # Lazy PEP 562 submodule loader (zero eager imports)
@@ -44,7 +45,7 @@ confloop/
     ├── test_tracking.py        # Delayed shift stability, datetime64[ns], max_pending, multi-fold CalSelectPlus
     ├── test_cascade.py         # Multi-kappa/Page-CUSUM, state_dict, w_guard, decide_batch, Welch-Satterthwaite
     ├── test_metrics.py         # Hypothesis invariants, circular MBB, worst-group coverage, pinball loss
-    ├── test_adapters.py        # Lazy import checks and mocked adapter integration tests
+    ├── test_adapters.py        # Lazy import checks, mock tests, and real-dependency adapter integration tests
     ├── test_leakage.py         # GuardedLabels blocking + IsolatedRNGStreams reproducibility
     ├── test_numerical_edges.py # Adversarial precision, extreme magnitudes, degenerate inputs, mutation invariants
     └── test_isolation.py       # Clean subprocess import check blocking heavy optional dependencies
@@ -117,3 +118,4 @@ Optional ecosystem groups (`qd`, `bo`, `sk`, `torch`) are declared under `[proje
 - `confloop.adapters.__init__` uses PEP 562 `__getattr__` so importing `confloop.adapters` performs zero eager submodule or third-party imports, while attribute access and `from confloop.adapters import *` load adapter modules lazily.
 - Each adapter (`ribs`, `botorch`, `sklearn`, `torch`) calls the shared `_require_optional` helper in `adapters/_utils.py` inside function/method calls, raising `ImportError` with `pip install "confloop[<extra>]"` when the extra is missing.
 - `tests/test_isolation.py` installs a custom `sys.meta_path` import blocker rejecting `torch`, `sklearn`, `ribs`, `botorch`, and `mujoco`, imports `confloop`, `confloop.contracts`, and `confloop.adapters` (plus its submodules), exercises all core operators and metrics, and confirms none of those packages (nor `pandas` or `matplotlib`) load in a fresh subprocess.
+- The Linux `adapters-real-deps` CI job installs `pyribs`, `scikit-learn`, `botorch`, and CPU `torch`, running `tests/test_adapters.py` under `pytest -W error` with zero skipped tests allowed.

@@ -277,8 +277,8 @@ class IsolatedRNGStreams:
 
     @classmethod
     def from_seed(cls, seed: int) -> IsolatedRNGStreams:
-        reject_guarded(seed, context="seed")
-        children = np.random.SeedSequence(seed).spawn(3)
+        seed_i = as_non_bool_int(seed, "seed", minimum=0)
+        children = np.random.SeedSequence(seed_i).spawn(3)
         return cls(
             optimizer=np.random.default_rng(children[0]),
             calibrator=np.random.default_rng(children[1]),

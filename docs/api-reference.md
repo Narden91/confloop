@@ -5,6 +5,7 @@
 ```python
 from confloop import (
     BatchConformalSelector,
+    BettingCUSUM,
     CalSelectPlus,
     ConformalCascadeGate,
     DelayBlockTracker,
@@ -12,10 +13,12 @@ from confloop import (
     GuardedLabels,
     IsolatedRNGStreams,
     LeakageError,
+    MatchedClockControls,
     MondrianHorizonCalibrator,
     __version__,
     bh_fcr_intervals,
     bh_select,
+    online_conformal_pvalue,
     pac_beta_binomial_quantile,
     uniform_thin,
     weighted_conformal_quantile,
@@ -93,9 +96,11 @@ bh_fcr_intervals(
     selected_index: ArrayLike,
     n_test: int,
     q: float,
+    *,
+    dependence: Literal["by_harmonic", "independent_simple"] = "by_harmonic",
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]
 ```
-Constructs Benjamini–Yekutieli FCR-adjusted split-conformal `(lower, upper)` intervals aligned to `selected_index`.
+Constructs Benjamini–Yekutieli FCR-adjusted split-conformal `(lower, upper)` intervals aligned to `selected_index` using `"by_harmonic"` (divides `q` by `H_{n_test}`, default) or `"independent_simple"` (`q * |S| / n_test`).
 
 ### `BatchSplit` & `SelectionResult` (frozen dataclasses)
 - `BatchSplit`: `cal_index`, `test_index`, `tie_keys`, `pool_size`, `unit_ids`.
@@ -131,7 +136,7 @@ Fields: `horizon`, `alpha`, `delta`, `num_strata`, `bin_edges`, `scales`, `strat
 - `get_table(horizon: int) -> MondrianTable`
 - `fit_uncertainty_scales(u1_cal: ArrayLike, u2_cal: ArrayLike, *, unit_ids: Sequence[Hashable] | None = None, allow_duplicate_units: bool = False) -> tuple[float, float]`
 - `combine_uncertainty(u1: ArrayLike, u2: ArrayLike, *, horizon: int | None = None, scales: tuple[float, float] | None = None) -> NDArray[np.float64]`
-- `fit_horizon(horizon: int, pred_returns: ArrayLike, target_returns: ArrayLike, raw_spreads: ArrayLike | None = None, *, u1=None, u2=None, unit_ids=None, val_pred_returns=None, val_raw_spreads=None, val_u1=None, val_u2=None, val_unit_ids=None, allow_duplicate_units: bool = False, use_pac: bool | None = None, spread_floor: float | None = None, bin_edges: ArrayLike | None = None, signed_residuals: bool = False) -> MondrianTable`
+- `fit_horizon(horizon: int, pred_returns: ArrayLike, target_returns: ArrayLike, raw_spreads: ArrayLike | None = None, *, u1=None, u2=None, unit_ids=None, val_pred_returns=None, val_raw_spreads=None, val_u1=None, val_u2=None, val_unit_ids=None, allow_duplicate_units: bool = False, use_pac: bool | None = None, spread_floor: float | None = None, bin_edges: ArrayLike | None = None, signed_residuals: bool = False) -> MondrianTable` (requires `alpha < 0.5` when `signed_residuals=True`; emits `UserWarning` if auxiliary parameters are fitted on `D_cal` when `val_*` splits are omitted)
 - `scale(horizon: int, pred_returns: ArrayLike, raw_spreads: ArrayLike, *, unit_ids=None, allow_overlapping_units: bool = False) -> NDArray[np.float64]`
 - `predict_interval(horizon: int, pred_returns: ArrayLike, raw_spreads: ArrayLike, *, unit_ids=None, allow_overlapping_units: bool = False) -> tuple[NDArray[np.float64], NDArray[np.float64]]`
 - `stratum_coverage(horizon: int, pred_returns: ArrayLike, target_returns: ArrayLike, raw_spreads: ArrayLike, *, unit_ids=None, allow_overlapping_units: bool = False) -> dict[int, float]`
@@ -152,7 +157,7 @@ weighted_conformal_quantile(
     cap_at_max: bool = False,
 ) -> NDArray[np.float64] | float
 ```
-Computes the exact weighted split-conformal quantile for 1D weights `(n,)` or batched query weights `(T, n)`.
+Computes the exact weighted split-conformal quantile for 1D weights `(n,)` or batched query weights `(T, n)` (`test_weight=None` defaults to `1.0`, Barber et al., 2023).
 
 ### `DelayBlockTracker`
 - `__init__(alpha: float = 0.10, period: int = 24, coarse_groups: int = 5, *, granularity: str = "auto", eta_blk: float = 0.30, normalize_by_delay: bool = True, scale_shrinkage: float = 2.0, scale_floor: float = 2e-3, gamma_floor: float = 1e-3, max_pending: int | None = None, timestamp_tol: float = 0.0)`
@@ -179,6 +184,18 @@ Computes the exact weighted split-conformal quantile for 1D weights `(n,)` or ba
 ---
 
 ## `confloop.cascade`
+
+### `online_conformal_pvalue`
+```python
+online_conformal_pvalue(
+    past_scores: ArrayLike,
+    current_score: float,
+    rng: np.random.Generator | int | None = None,
+    *,
+    tie_key: float | None = None,
+) -> float
+```
+Computes Vovk's smoothed online conformal p-value (`i.i.d. Unif(0, 1)` under exchangeability) for sequential e-processes.
 
 ### `BettingCUSUM`
 - `__init__(alpha: float = 0.05, *, kappa: float | Sequence[float] = 0.5, bet_fraction: float = 1.0, p_floor: float = 1e-4, mode: Literal["mixture", "page_cusum"] = "mixture")`
@@ -219,9 +236,9 @@ Computes the exact weighted split-conformal quantile for 1D weights `(n,)` or ba
 
 Submodules never import optional libraries until an adapter method/function is called; missing extras raise `ImportError` naming `pip install "confloop[<extra>]"`.
 
-- `confloop.adapters.ribs` (`confloop[qd]`): `ConformalRibsSelector` (`split_batch`, `select_batch`, `ask_select`)
+- `confloop.adapters.ribs` (`confloop[qd]`): `ConformalRibsSelector` (`split_batch`, `select_batch`, `ask_select(..., tell_selected=False, tell_mode="archive" | "full_tell")`)
 - `confloop.adapters.botorch` (`confloop[bo]`): `BoTorchConformalSelector`, `botorch_posterior_select`
-- `confloop.adapters.sklearn` (`confloop[sk]`): `ConformalSklearnRegressor` (`fit`, `predict_interval`, `predict_decision`)
+- `confloop.adapters.sklearn` (`confloop[sk]`): `ConformalSklearnRegressor` (`fit(..., cal_fraction=0.5, spread_fraction=0.25, fit_spread_estimator=False, ...)`, `predict(X)`, `predict_interval(X, ...)`, `predict_decision(X, ...)`, `get_params(deep=True)`, `set_params(**params)`)
 - `confloop.adapters.torch` (`confloop[torch]`): `torch_ensemble_guard`, `torch_mondrian_intervals`
 
 ---
